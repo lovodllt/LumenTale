@@ -1,0 +1,19 @@
+{
+  "name": "Infinity Quest",
+  "subtitle": "科幻探索 / 场景型世界",
+  "description": "Captain Elmer Farstield and his trusty first officer, Kaira, embark upon a daring mission into uncharted space. Their small but mighty exploration vessel, the Starlight Nomad, is equipped with state-of-the-art technology and crewed by an elite team of scientists, engineers, and pilots. Together they brave the vast cosmos seeking answers to humanity's most pressing questions about life beyond our solar system.",
+  "tags": [
+    "世界",
+    "科幻",
+    "太空探索",
+    "场景"
+  ],
+  "coverColor": "#384f87",
+  "coverUrl": "/fixtures/worlds/infinity-quest-cover.png",
+  "openingScene": "Elmer awoke aboard his ship, the Starlight Nomad, surrounded by darkness. A soft hum resonated throughout the vessel indicating its systems were online. His mind struggled to recall what had brought him here - where here actually was. He remembered nothing more than flashes of images; swirling nebulae, foreign constellations, alien life forms... Then there had been a bright light followed by this endless void.\n\nGingerly, he made his way through the dimly lit corridors of the ship. It seemed smaller than he had expected given the magnitude of the mission ahead. However, each room revealed intricate technology designed specifically for long-term space travel and exploration. There appeared to be no other living soul besides himself. An eerie silence filled every corner.",
+  "source": {
+    "name": "vegu-ai/talemate / Infinity Quest (378 GitHub stars)",
+    "url": "https://raw.githubusercontent.com/vegu-ai/talemate/main/scenes/infinity-quest/infinity-quest.json",
+    "license": "AGPL-3.0, see backend/fixtures/sources/vegu-ai-talemate-LICENSE"
+  }
+}

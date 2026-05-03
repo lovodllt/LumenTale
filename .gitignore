@@ -1,0 +1,8 @@
+node_modules/
+dist/
+.env
+*.log
+.lumentale-*.pid
+.lumentale-*.log
+backend/data/store.json
+backend/data/uploads/

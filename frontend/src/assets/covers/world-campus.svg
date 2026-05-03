@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 1200" role="img" aria-label="校园世界书封面">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#24364a"/>
+      <stop offset=".55" stop-color="#577b80"/>
+      <stop offset="1" stop-color="#d6bd74"/>
+    </linearGradient>
+  </defs>
+  <rect width="900" height="1200" fill="url(#bg)"/>
+  <circle cx="705" cy="180" r="110" fill="#f7e6a4" opacity=".75"/>
+  <path d="M90 780h720v310H90z" fill="#162531"/>
+  <path d="M160 610h580v210H160z" fill="#263d4a"/>
+  <path d="M230 460h440v170H230z" fill="#31505d"/>
+  <path d="M410 250h80v230h-80z" fill="#1c303b"/>
+  <path d="M386 250h128l-64-78z" fill="#d6bd74"/>
+  <g fill="#e9f0dc" opacity=".85">
+    <rect x="210" y="660" width="70" height="86" rx="6"/>
+    <rect x="330" y="660" width="70" height="86" rx="6"/>
+    <rect x="500" y="660" width="70" height="86" rx="6"/>
+    <rect x="620" y="660" width="70" height="86" rx="6"/>
+  </g>
+  <path d="M0 940c160-72 306-82 438-30 190 74 340 50 462-48v338H0z" fill="#0e1d26" opacity=".9"/>
+</svg>

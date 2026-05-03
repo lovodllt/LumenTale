@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 1200" role="img" aria-label="档案世界书封面">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#1c2232"/>
+      <stop offset=".52" stop-color="#5c5378"/>
+      <stop offset="1" stop-color="#b79d74"/>
+    </linearGradient>
+  </defs>
+  <rect width="900" height="1200" fill="url(#bg)"/>
+  <path d="M200 182h500v770H200z" fill="#efe4c8"/>
+  <path d="M240 236h420v44H240zM240 330h330v28H240zM240 392h380v28H240zM240 454h300v28H240z" fill="#31404c" opacity=".58"/>
+  <path d="M170 230h500v770H170z" fill="#d8c79f"/>
+  <path d="M218 300h404v44H218zM218 402h330v28H218zM218 464h376v28H218zM218 526h250v28H218zM218 662h360v28H218z" fill="#263744" opacity=".62"/>
+  <circle cx="642" cy="758" r="86" fill="#7b4f5f" opacity=".78"/>
+  <path d="M0 930c160-82 336-92 528-30 148 48 270 28 372-56v356H0z" fill="#111824" opacity=".88"/>
+</svg>

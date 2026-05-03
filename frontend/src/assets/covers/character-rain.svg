@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 1200" role="img" aria-label="雨巷角色封面">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#1a2e36"/>
+      <stop offset=".5" stop-color="#527f87"/>
+      <stop offset="1" stop-color="#d7b26b"/>
+    </linearGradient>
+  </defs>
+  <rect width="900" height="1200" fill="url(#bg)"/>
+  <path d="M110 0h210v1200H110zM610 0h180v1200H610z" fill="#0f1d24" opacity=".28"/>
+  <path d="M0 870c142-70 280-86 414-46 190 56 328 40 486-68v444H0z" fill="#12232b" opacity=".82"/>
+  <circle cx="444" cy="330" r="82" fill="#e6c7ad"/>
+  <path d="M296 332c40-138 250-152 306 0-76-54-226-54-306 0z" fill="#22323a"/>
+  <path d="M306 506h276c60 120 58 244 0 372H306c-60-128-60-252 0-372z" fill="#f3d391"/>
+  <path d="M278 548c94 68 234 70 340 0" fill="none" stroke="#7db1ab" stroke-width="28" stroke-linecap="round"/>
+  <g stroke="#dff3f2" stroke-width="6" stroke-linecap="round" opacity=".48">
+    <path d="M152 118l-34 118M254 80l-44 146M706 96l-52 162M792 306l-40 122M170 470l-52 162M624 432l-48 148M760 674l-44 136"/>
+  </g>
+</svg>

@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 1200" role="img" aria-label="月色角色封面">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#162a3b"/>
+      <stop offset=".55" stop-color="#3f6f7c"/>
+      <stop offset="1" stop-color="#c5b98a"/>
+    </linearGradient>
+    <radialGradient id="moon" cx=".72" cy=".18" r=".28">
+      <stop offset="0" stop-color="#fff8d4"/>
+      <stop offset=".35" stop-color="#e7dbc1"/>
+      <stop offset="1" stop-color="#e7dbc1" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect width="900" height="1200" fill="url(#bg)"/>
+  <rect width="900" height="1200" fill="url(#moon)"/>
+  <path d="M0 850c170-90 290-98 450-42 180 64 310 38 450-70v462H0z" fill="#0f202d" opacity=".8"/>
+  <path d="M150 315c70-88 142-132 250-132 166 0 282 126 282 310 0 174-104 334-282 334-162 0-272-130-272-318 0-73 8-133 22-194z" fill="#101923" opacity=".54"/>
+  <circle cx="410" cy="320" r="84" fill="#e6c9b6"/>
+  <path d="M284 303c42-126 225-151 282-22 18 41 24 86 28 137-76-48-168-72-276-72-12 0-22-17-34-43z" fill="#1d2837"/>
+  <path d="M286 492c72-35 164-34 246 0 70 142 55 282-40 392H330c-85-108-103-247-44-392z" fill="#d7e6e8"/>
+  <path d="M330 514c30 68 72 112 126 137 50-24 88-68 114-137" fill="none" stroke="#5c8f9b" stroke-width="24" stroke-linecap="round"/>
+  <g fill="#f4f9f8" opacity=".82">
+    <circle cx="158" cy="150" r="5"/>
+    <circle cx="235" cy="108" r="3"/>
+    <circle cx="668" cy="95" r="4"/>
+    <circle cx="746" cy="390" r="3"/>
+    <circle cx="102" cy="440" r="4"/>
+    <circle cx="810" cy="525" r="5"/>
+  </g>
+</svg>

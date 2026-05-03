@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 1200" role="img" aria-label="焰色角色封面">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#301719"/>
+      <stop offset=".5" stop-color="#8c493a"/>
+      <stop offset="1" stop-color="#e0a35f"/>
+    </linearGradient>
+    <radialGradient id="fire" cx=".3" cy=".22" r=".56">
+      <stop offset="0" stop-color="#ffd28d"/>
+      <stop offset=".42" stop-color="#db6b3f" stop-opacity=".8"/>
+      <stop offset="1" stop-color="#db6b3f" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect width="900" height="1200" fill="url(#bg)"/>
+  <rect width="900" height="1200" fill="url(#fire)"/>
+  <path d="M0 820c136 64 278 70 424 18 184-65 328-50 476 76v286H0z" fill="#190d10" opacity=".8"/>
+  <path d="M404 194c126 0 220 100 220 236 0 86-30 150-82 190 78 72 102 164 86 292H258c-21-128 5-224 84-292-52-42-82-106-82-190 0-136 92-236 144-236z" fill="#211519" opacity=".65"/>
+  <circle cx="446" cy="324" r="86" fill="#d8a38e"/>
+  <path d="M306 330c22-130 250-174 306-18-56-26-112-27-162 1-55-28-100-22-144 17z" fill="#271820"/>
+  <path d="M306 506h276c64 100 76 224 34 372H274c-44-148-32-272 32-372z" fill="#27323b"/>
+  <path d="M268 646c110 26 232 27 362 0" fill="none" stroke="#d66b43" stroke-width="30" stroke-linecap="round"/>
+  <g fill="#ffd59a" opacity=".78">
+    <circle cx="134" cy="210" r="8"/>
+    <circle cx="696" cy="178" r="5"/>
+    <circle cx="774" cy="440" r="7"/>
+    <circle cx="198" cy="596" r="5"/>
+    <circle cx="668" cy="710" r="4"/>
+  </g>
+</svg>

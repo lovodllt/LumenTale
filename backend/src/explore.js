@@ -1,0 +1,763 @@
+import { inferDescriptiveTags, normalizeTags } from "./importers.js";
+
+const adultPatterns = [/18\+|adult|nsfw|spicy|mature|explicit|sexual/i];
+
+const githubHeaders = {
+  accept: "application/vnd.github+json",
+  "user-agent": "LumenTale-Explore"
+};
+
+const localizedLabels = new Map([
+  ["github-st-presets", "ST Presets 角色卡"],
+  ["github-st-worldbooks", "ST Presets 世界书"],
+  ["github-teknium", "Teknium 角色卡"],
+  ["chub", "Chub 归档"],
+  ["char_tavern", "Character Tavern 归档"],
+  ["janitorai", "JanitorAI 归档"],
+  ["risuai", "RisuAI 归档"],
+  ["booru", "Booru 归档"],
+  ["webring", "Webring 归档"],
+  ["generic", "通用归档"],
+  ["programming team", "编程团队"],
+  ["expert panel", "专家顾问团"],
+  ["ai council", "AI 顾问会"],
+  ["world books", "世界书"],
+  ["character cards", "角色卡"]
+]);
+
+const githubIndexCache = new Map();
+const githubIndexTtlMs = 1000 * 60 * 30;
+
+export const builtinExploreSources = [
+  {
+    id: "github-st-presets",
+    kind: "github",
+    type: "character",
+    owner: "prolix-oc",
+    repo: "ST-Presets",
+    branch: "main",
+    root: "Character Cards",
+    label: "ST Presets 角色卡",
+    license: "AGPL-3.0"
+  },
+  {
+    id: "github-st-worldbooks",
+    kind: "github",
+    type: "worldbook",
+    owner: "prolix-oc",
+    repo: "ST-Presets",
+    branch: "main",
+    root: "World Books",
+    label: "ST Presets 世界书",
+    license: "AGPL-3.0"
+  },
+  {
+    id: "github-teknium",
+    kind: "github",
+    type: "character",
+    owner: "teknium1",
+    repo: "character-cards",
+    branch: "main",
+    root: "",
+    label: "Teknium 角色卡",
+    license: "MIT"
+  }
+];
+
+const builtinSourceMap = new Map(builtinExploreSources.map((source) => [source.id, source]));
+
+export const normalizeExploreBaseUrl = (value = "") => String(value ?? "").trim().replace(/\/+$/, "");
+export const hasExploreSources = (baseUrl = "") =>
+  builtinExploreSources.length > 0 || Boolean(normalizeExploreBaseUrl(baseUrl));
+
+export const exploreApiUrl = (baseUrl, path) => {
+  const base = normalizeExploreBaseUrl(baseUrl);
+  if (!base) return "";
+  return new URL(path.replace(/^\//, ""), `${base}/`).toString();
+};
+
+export const exploreSourceUrl = (baseUrl, source, id) =>
+  exploreApiUrl(baseUrl, `/api/character/${encodeURIComponent(source)}/${encodeURIComponent(id)}`);
+
+export const exploreCardUrl = (baseUrl, source, id) =>
+  exploreApiUrl(baseUrl, `/api/card/${encodeURIComponent(source)}/${encodeURIComponent(id)}`);
+
+const asArray = (value) => {
+  if (!value) return [];
+  if (Array.isArray(value)) return value;
+  return [value];
+};
+
+const cleanString = (value) => String(value ?? "").trim();
+
+const compactStrings = (...groups) =>
+  [...new Set(groups.flatMap(asArray).map(cleanString).filter(Boolean))];
+
+const encodeId = (value) => Buffer.from(value, "utf8").toString("base64url");
+const decodeId = (value) => Buffer.from(String(value), "base64url").toString("utf8");
+
+const githubApiTreeUrl = (source) =>
+  `https://api.github.com/repos/${source.owner}/${source.repo}/git/trees/${encodeURIComponent(source.branch)}?recursive=1`;
+
+const githubRawUrl = (source, filePath) =>
+  `https://raw.githubusercontent.com/${source.owner}/${source.repo}/${source.branch}/${filePath
+    .split("/")
+    .map(encodeURIComponent)
+    .join("/")}`;
+
+const githubBlobUrl = (source, filePath) =>
+  `https://github.com/${source.owner}/${source.repo}/blob/${source.branch}/${filePath
+    .split("/")
+    .map(encodeURIComponent)
+    .join("/")}`;
+
+const buildBuiltInImageUrl = (sourceId, id, variant) =>
+  `/api/explore/image/source/${encodeURIComponent(sourceId)}/${encodeURIComponent(id)}?variant=${encodeURIComponent(variant)}`;
+
+const buildRemoteImageUrl = (hash, variant) =>
+  `/api/explore/image/remote/${encodeURIComponent(hash)}?variant=${encodeURIComponent(variant)}`;
+
+const githubDisplayName = (value) =>
+  cleanString(value)
+    .replace(/\.[^.]+$/, "")
+    .replace(/[-_]+/g, " ")
+    .replace(/\s+/g, " ");
+
+const localizeLabel = (value) => localizedLabels.get(cleanString(value).toLowerCase()) ?? cleanString(value);
+
+const localizeTags = (tags = []) =>
+  compactStrings(tags)
+    .map(localizeLabel)
+    .filter((tag) => tag !== "原创" && tag !== "原创内容" && tag.toLowerCase() !== "original content");
+
+const buildLocalizedSummary = ({ type, sourceLabel, author = "", tags = [] }) => {
+  const category = localizeTags(tags).join(" / ");
+  const localizedAuthor = localizeLabel(author);
+  if (type === "worldbook") {
+    return category ? `世界书分类：${category}` : `来自 ${sourceLabel} 的世界书资源`;
+  }
+  if (localizedAuthor && category && (localizeTags(tags).length !== 1 || localizeTags(tags)[0] !== localizedAuthor)) {
+    return `来自 ${category} 的角色卡，由 ${localizedAuthor} 整理`;
+  }
+  if (category) return `来自 ${category} 的角色卡资源`;
+  if (localizedAuthor) return `由 ${localizedAuthor} 整理的角色卡`;
+  return `来自 ${sourceLabel} 的角色卡资源`;
+};
+
+const buildExploreTags = (payload = {}, fallbackTags = []) => {
+  const inferred = inferDescriptiveTags(payload).filter((tag) => tag !== "18+");
+  if (inferred.length > 0) {
+    return inferred;
+  }
+  return localizeTags(fallbackTags)
+    .filter((tag) => !/^(character cards|world books)$/i.test(tag))
+    .slice(0, 4);
+};
+
+const filterExploreItemsByTags = (items = [], tags = []) => {
+  const required = normalizeTags(tags).map((tag) => tag.toLowerCase());
+  if (required.length === 0) return items;
+  return items.filter((item) => {
+    const haystack = normalizeTags(item.tags).map((tag) => tag.toLowerCase());
+    return required.every((tag) => haystack.includes(tag));
+  });
+};
+
+const normalizeBuiltInItem = ({ source, id, name, author = "", description = "", originalDescription = "", tags = [], thumbnailUrl = "", imageUrl = "", adult = false, warnings = [], sourceUrl = "", imported = false }) => ({
+  id,
+  source: source.id,
+  sourceLabel: source.label,
+  type: source.type,
+  name,
+  author,
+  description,
+  originalDescription,
+  tags: localizeTags(tags),
+  thumbnailUrl,
+  imageUrl,
+  adult,
+  warnings,
+  license: source.license ?? "",
+  sourceUrl,
+  imported
+});
+
+export const exploreWarnings = (item = {}) => {
+  const metadata = item.metadata ?? item.definition?.metadata ?? item.data?.metadata ?? {};
+  return compactStrings(
+    item.warnings,
+    item.warning,
+    item.content_warnings,
+    item.contentWarnings,
+    item.safety,
+    item.rating,
+    metadata.warnings,
+    metadata.warning,
+    metadata.content_warnings,
+    metadata.contentWarnings,
+    metadata.rating,
+    metadata.safety
+  );
+};
+
+export const isAdultExploreItem = (item = {}) => {
+  if (item.adult === true || item.nsfw === true || item.is_nsfw === true) return true;
+  const tags = localizeTags(compactStrings(item.tags, item.definition?.tags, item.data?.tags));
+  const warnings = exploreWarnings(item);
+  return [...tags, ...warnings].some((value) => adultPatterns.some((pattern) => pattern.test(value)));
+};
+
+const exploreName = (item) =>
+  cleanString(item.name) ||
+  cleanString(item.definition?.name) ||
+  cleanString(item.data?.name) ||
+  cleanString(item.path) ||
+  "未命名角色";
+
+const exploreDescription = (item) =>
+  cleanString(item.description) ||
+  cleanString(item.definition?.description) ||
+  cleanString(item.definition?.creator_notes) ||
+  cleanString(item.data?.description) ||
+  cleanString(item.first_mes) ||
+  "";
+
+export const normalizeExploreItem = ({ item, baseUrl, importedUrls = new Set() }) => {
+  if (item?.sourceUrl && item?.thumbnailUrl !== undefined && item?.license !== undefined) {
+    return {
+      ...item,
+      imported: item.imported || importedUrls.has(item.sourceUrl)
+    };
+  }
+
+  const id = cleanString(item.id ?? item.character_id ?? item.path ?? item.slug);
+  const source = cleanString(item.source ?? item.platform ?? "generic");
+  const imageHash = cleanString(item.image_hash ?? item.imageHash ?? item.image);
+  const sourceUrl = exploreSourceUrl(baseUrl, source, id);
+  const rawTags = compactStrings(item.tags, item.definition?.tags, item.data?.tags);
+  const warnings = exploreWarnings(item);
+  const explicitType = cleanString(item.type ?? item.item_type ?? item.kind).toLowerCase();
+  const type = explicitType === "worldbook" || explicitType === "lorebook" ? "worldbook" : "character";
+  const author = cleanString(item.author ?? item.creator ?? item.created_by);
+  const originalDescription = exploreDescription(item);
+  const sourceLabel = localizeLabel(source);
+  const tags = buildExploreTags(
+    {
+      ...item,
+      name: exploreName(item),
+      description: originalDescription,
+      author
+    },
+    rawTags
+  );
+
+  return {
+    id,
+    source,
+    sourceLabel,
+    type,
+    name: exploreName(item),
+    author,
+    description: buildLocalizedSummary({ type, sourceLabel, author, tags }),
+    originalDescription,
+    tags,
+    thumbnailUrl: imageHash ? buildRemoteImageUrl(imageHash, "thumb") : "",
+    imageUrl: imageHash ? buildRemoteImageUrl(imageHash, "full") : "",
+    adult: isAdultExploreItem({ ...item, tags, warnings }),
+    warnings,
+    license: cleanString(item.license ?? item.source?.license),
+    sourceUrl,
+    imported: importedUrls.has(sourceUrl)
+  };
+};
+
+export const normalizeExploreSearchPayload = ({ payload, baseUrl, includeAdult = false, importedUrls = new Set() }) => {
+  const rawResults = Array.isArray(payload?.results)
+    ? payload.results
+    : Array.isArray(payload?.items)
+      ? payload.items
+      : Array.isArray(payload)
+        ? payload
+        : [];
+  const allItems = rawResults
+    .map((item) => normalizeExploreItem({ item, baseUrl, importedUrls }))
+    .filter((item) => item.id && item.source);
+  const items = includeAdult ? allItems : allItems.filter((item) => !item.adult);
+
+  return {
+    configured: hasExploreSources(baseUrl),
+    items,
+    total: Number(payload?.total ?? items.length),
+    page: Number(payload?.page ?? 1),
+    perPage: Number(payload?.per_page ?? payload?.perPage ?? items.length),
+    pages: Number(payload?.pages ?? 1)
+  };
+};
+
+export const isExplicitWorldbookPayload = (payload = {}) => {
+  const type = cleanString(payload.type ?? payload.item_type ?? payload.kind ?? payload.format).toLowerCase();
+  return type === "worldbook" || type === "lorebook";
+};
+
+export const importedSourceUrls = (data) =>
+  new Set([
+    ...(data.characters ?? []).map((item) => item.source?.url).filter(Boolean),
+    ...(data.worldbooks ?? []).map((item) => item.source?.url).filter(Boolean)
+  ]);
+
+const fetchJsonAbsolute = async (url, fetchImpl = fetch, headers = {}) => {
+  const response = await fetchImpl(url, { headers });
+  if (!response.ok) {
+    throw new Error(`远程探索源返回 ${response.status}`);
+  }
+  return response.json();
+};
+
+const fetchBufferAbsolute = async (url, fetchImpl = fetch, headers = {}) => {
+  const response = await fetchImpl(url, { headers });
+  if (!response.ok) {
+    throw new Error(`远程探索源返回 ${response.status}`);
+  }
+  return {
+    buffer: Buffer.from(await response.arrayBuffer()),
+    contentType: response.headers?.get?.("content-type") ?? ""
+  };
+};
+
+export const fetchExploreJson = async ({ baseUrl, path, fetchImpl = fetch }) => {
+  const response = await fetchImpl(exploreApiUrl(baseUrl, path));
+  if (!response.ok) {
+    throw new Error(`远程探索源返回 ${response.status}`);
+  }
+  return response.json();
+};
+
+export const fetchExploreBuffer = async ({ baseUrl, path, fetchImpl = fetch }) => {
+  const response = await fetchImpl(exploreApiUrl(baseUrl, path));
+  if (!response.ok) {
+    throw new Error(`远程探索源返回 ${response.status}`);
+  }
+  const contentType = response.headers?.get?.("content-type") ?? "";
+  const buffer = Buffer.from(await response.arrayBuffer());
+  return { buffer, contentType };
+};
+
+const buildGithubIndex = (source, payload) => {
+  const prefix = source.root ? `${source.root}/` : "";
+  const tree = Array.isArray(payload?.tree) ? payload.tree : [];
+  const nodes = new Map();
+
+  for (const entry of tree) {
+    if (entry?.type !== "blob" || typeof entry.path !== "string") continue;
+    if (prefix && !entry.path.startsWith(prefix)) continue;
+    if (!entry.path.toLowerCase().endsWith(".json") && !entry.path.toLowerCase().endsWith(".png")) continue;
+
+    const relativePath = prefix ? entry.path.slice(prefix.length) : entry.path;
+    if (!relativePath || relativePath.startsWith(".") || /(^|\/)README(\.|$)/i.test(relativePath)) continue;
+
+    const extension = relativePath.toLowerCase().endsWith(".png") ? ".png" : ".json";
+    const key = relativePath.slice(0, -extension.length);
+    const node = nodes.get(key) ?? {
+      key,
+      id: encodeId(key),
+      jsonPath: "",
+      pngPath: "",
+      segments: key.split("/").filter(Boolean)
+    };
+    if (extension === ".json") {
+      node.jsonPath = entry.path;
+    } else {
+      node.pngPath = entry.path;
+    }
+    nodes.set(key, node);
+  }
+
+  return [...nodes.values()]
+    .filter((node) => node.jsonPath || node.pngPath)
+    .map((node) => {
+      const name = githubDisplayName(node.segments.at(-1) ?? node.key);
+      const tags = node.segments.slice(0, -1).map(githubDisplayName).filter(Boolean);
+      return {
+        ...node,
+        name,
+        author: source.id === "github-teknium" ? githubDisplayName(node.segments[0] ?? "") : "",
+        description: tags.join(" / "),
+        tags,
+        thumbnailUrl: node.pngPath ? githubRawUrl(source, node.pngPath) : "",
+        sourceUrl: githubBlobUrl(source, node.jsonPath || node.pngPath)
+      };
+    })
+    .sort((left, right) => left.name.localeCompare(right.name, "zh-Hans-CN"));
+};
+
+const loadGithubSourceIndex = async (source, fetchImpl = fetch) => {
+  const cached = githubIndexCache.get(source.id);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.items;
+  }
+
+  const payload = await fetchJsonAbsolute(githubApiTreeUrl(source), fetchImpl, githubHeaders);
+  const items = buildGithubIndex(source, payload);
+  githubIndexCache.set(source.id, { expiresAt: Date.now() + githubIndexTtlMs, items });
+  return items;
+};
+
+const getGithubSourceById = (sourceId) => builtinSourceMap.get(sourceId) ?? null;
+
+const getGithubNodeById = async (sourceId, id, fetchImpl = fetch) => {
+  const source = getGithubSourceById(sourceId);
+  if (!source) return null;
+  const pathKey = decodeId(id);
+  const items = await loadGithubSourceIndex(source, fetchImpl);
+  const item = items.find((entry) => entry.key === pathKey);
+  if (!item) {
+    throw new Error("未找到对应的 GitHub 探索条目。");
+  }
+  return { source, item };
+};
+
+const matchGithubQuery = (item, query) => {
+  if (!query) return true;
+  const haystack = [item.name, item.author, item.description, ...item.tags].join("\n").toLowerCase();
+  return haystack.includes(query.toLowerCase());
+};
+
+const listGithubExploreItems = async ({ source, query = "", includeAdult = false, importedUrls = new Set(), fetchImpl = fetch }) => {
+  const items = await loadGithubSourceIndex(source, fetchImpl);
+  return items
+    .filter((item) => matchGithubQuery(item, query))
+    .map((item) =>
+      normalizeBuiltInItem({
+        source,
+        id: item.id,
+        name: item.name,
+        author: localizeLabel(item.author),
+        description: buildLocalizedSummary({
+          type: source.type,
+          sourceLabel: source.label,
+          author: item.author,
+          tags: item.tags
+        }),
+        originalDescription: item.description,
+        tags: buildExploreTags(item, item.tags),
+        thumbnailUrl: item.thumbnailUrl ? buildBuiltInImageUrl(source.id, item.id, "thumb") : "",
+        imageUrl: item.thumbnailUrl ? buildBuiltInImageUrl(source.id, item.id, "full") : "",
+        adult: false,
+        warnings: [],
+        sourceUrl: item.sourceUrl,
+        imported: importedUrls.has(item.sourceUrl)
+      })
+    )
+    .filter((item) => includeAdult || !item.adult);
+};
+
+const remoteSearchItems = async ({ baseUrl, query = "", source = "all", includeAdult = false, importedUrls = new Set(), fetchImpl = fetch }) => {
+  if (!normalizeExploreBaseUrl(baseUrl)) {
+    return [];
+  }
+
+  const params = new URLSearchParams({
+    q: query,
+    source,
+    page: "1",
+    per_page: "200"
+  });
+  const payload = await fetchExploreJson({ baseUrl, path: `/api/search?${params.toString()}`, fetchImpl });
+  return normalizeExploreSearchPayload({ payload, baseUrl, includeAdult, importedUrls }).items;
+};
+
+export const searchExploreItems = async ({
+  baseUrl,
+  query = "",
+  source = "all",
+  page = 1,
+  perPage = 24,
+  selectedTags = [],
+  includeAdult = false,
+  importedUrls = new Set(),
+  fetchImpl = fetch
+}) => {
+  const normalizedBaseUrl = normalizeExploreBaseUrl(baseUrl);
+  let items = [];
+
+  if (source === "all") {
+    const [githubLists, remoteItems] = await Promise.all([
+      Promise.all(
+        builtinExploreSources.map((builtin) =>
+          listGithubExploreItems({ source: builtin, query, includeAdult, importedUrls, fetchImpl })
+        )
+      ),
+      remoteSearchItems({ baseUrl: normalizedBaseUrl, query, source: "all", includeAdult, importedUrls, fetchImpl })
+    ]);
+    items = [...githubLists.flat(), ...remoteItems];
+  } else if (builtinSourceMap.has(source)) {
+    items = await listGithubExploreItems({
+      source: builtinSourceMap.get(source),
+      query,
+      includeAdult,
+      importedUrls,
+      fetchImpl
+    });
+  } else {
+    items = await remoteSearchItems({
+      baseUrl: normalizedBaseUrl,
+      query,
+      source,
+      includeAdult,
+      importedUrls,
+      fetchImpl
+    });
+  }
+
+  const filtered = filterExploreItemsByTags(items, selectedTags);
+  const availableTags = [...new Set(filtered.flatMap((item) => normalizeTags(item.tags)))].sort((a, b) =>
+    a.localeCompare(b, "zh-Hans-CN")
+  );
+  const ordered = filtered.sort((left, right) => {
+    const imageDelta = Number(Boolean(right.thumbnailUrl)) - Number(Boolean(left.thumbnailUrl));
+    if (imageDelta !== 0) return imageDelta;
+    return left.name.localeCompare(right.name, "zh-Hans-CN");
+  });
+  const total = ordered.length;
+  const safePage = Math.max(1, page);
+  const safePerPage = Math.max(1, perPage);
+  const pages = Math.max(1, Math.ceil(total / safePerPage));
+  const currentPage = Math.min(safePage, pages);
+  const start = (currentPage - 1) * safePerPage;
+
+  return {
+    configured: hasExploreSources(normalizedBaseUrl),
+    items: ordered.slice(start, start + safePerPage),
+    availableTags,
+    total,
+    page: currentPage,
+    perPage: safePerPage,
+    pages
+  };
+};
+
+const deriveGithubDetail = ({ source, item, payload, importedUrls = new Set() }) => {
+  const data = payload?.data ?? payload ?? {};
+  const rawTags = compactStrings(data.tags, payload?.tags, item.tags);
+  const warnings = exploreWarnings(payload);
+  const descriptionText =
+    cleanString(data.description) ||
+    cleanString(data.creator_notes) ||
+    cleanString(payload?.description) ||
+    item.originalDescription ||
+    "";
+  const author = cleanString(data.creator ?? payload?.creator ?? item.author);
+  const listSummary = buildLocalizedSummary({
+    type: source.type,
+    sourceLabel: source.label,
+    author,
+    tags: rawTags
+  });
+  const tags = buildExploreTags(
+    {
+      ...data,
+      name: cleanString(data.name) || item.name,
+      description: descriptionText,
+      author,
+      first_mes: cleanString(data.first_mes ?? data.firstMessage ?? data.greeting),
+      personality: cleanString(data.personality),
+      scenario: cleanString(data.scenario ?? data.world_scenario)
+    },
+    rawTags
+  );
+
+  return {
+    item: normalizeBuiltInItem({
+      source,
+      id: item.id,
+      name: cleanString(data.name) || item.name,
+      author: localizeLabel(author),
+      description: listSummary,
+      originalDescription: descriptionText,
+      tags,
+      thumbnailUrl: item.thumbnailUrl ? buildBuiltInImageUrl(source.id, item.id, "thumb") : "",
+      imageUrl: item.thumbnailUrl ? buildBuiltInImageUrl(source.id, item.id, "full") : "",
+      adult: isAdultExploreItem({ ...payload, tags, warnings }),
+      warnings,
+      sourceUrl: item.sourceUrl,
+      imported: importedUrls.has(item.sourceUrl)
+    }),
+    detail: {
+      description: descriptionText || listSummary,
+      originalDescription: descriptionText,
+      firstMessage: cleanString(data.first_mes ?? data.firstMessage ?? data.greeting),
+      personality: cleanString(data.personality),
+      scenario: cleanString(data.scenario ?? data.world_scenario)
+    }
+  };
+};
+
+export const fetchExploreItemDetail = async ({ baseUrl, source, id, importedUrls = new Set(), fetchImpl = fetch }) => {
+  if (builtinSourceMap.has(source)) {
+    const node = await getGithubNodeById(source, id, fetchImpl);
+    const payload = node.item.jsonPath
+      ? await fetchJsonAbsolute(githubRawUrl(node.source, node.item.jsonPath), fetchImpl)
+      : {};
+
+    if (node.source.type === "worldbook") {
+      const entryCount = Object.keys(payload?.entries ?? {}).length || (Array.isArray(payload?.entries) ? payload.entries.length : 0);
+      const description = cleanString(payload?.description) || `${entryCount} 条世界书条目`;
+      return {
+        item: normalizeBuiltInItem({
+          source: node.source,
+          id: node.item.id,
+          name: cleanString(payload?.name) || node.item.name,
+          author: "",
+          description,
+          originalDescription: "",
+          tags: node.item.tags,
+          thumbnailUrl: "",
+          imageUrl: "",
+          adult: false,
+          warnings: [],
+          sourceUrl: node.item.sourceUrl,
+          imported: importedUrls.has(node.item.sourceUrl)
+        }),
+        detail: {
+          description,
+          originalDescription: "",
+          firstMessage: "",
+          personality: "",
+          scenario: ""
+        }
+      };
+    }
+
+    return deriveGithubDetail({ source: node.source, item: node.item, payload, importedUrls });
+  }
+
+  if (!normalizeExploreBaseUrl(baseUrl)) {
+    throw new Error("还没有配置探索来源。请设置 LUMENTALE_EXPLORE_BASE_URL。");
+  }
+
+  const detail = await fetchExploreJson({
+    baseUrl,
+    path: `/api/character/${encodeURIComponent(source)}/${encodeURIComponent(id)}`,
+    fetchImpl
+  });
+  const item = normalizeExploreItem({
+    item: detail,
+    baseUrl,
+    importedUrls
+  });
+  const originalDescription = exploreDescription(detail);
+  return {
+    item,
+    detail: {
+      description: originalDescription || item.description,
+      originalDescription,
+      firstMessage: detail.first_mes ?? detail.firstMessage ?? detail.definition?.first_mes ?? detail.data?.first_mes ?? "",
+      personality: detail.personality ?? detail.definition?.personality ?? detail.data?.personality ?? "",
+      scenario: detail.scenario ?? detail.definition?.scenario ?? detail.data?.scenario ?? ""
+    }
+  };
+};
+
+export const fetchExploreImportPayload = async ({ baseUrl, source, id, fetchImpl = fetch }) => {
+  if (builtinSourceMap.has(source)) {
+    const node = await getGithubNodeById(source, id, fetchImpl);
+    const payload = node.item.jsonPath
+      ? await fetchJsonAbsolute(githubRawUrl(node.source, node.item.jsonPath), fetchImpl)
+      : null;
+    const card =
+      node.source.type === "character" && node.item.pngPath
+        ? await fetchBufferAbsolute(githubRawUrl(node.source, node.item.pngPath), fetchImpl)
+        : null;
+
+    return {
+      item: payload ? deriveGithubDetail({ source: node.source, item: node.item, payload }).item : normalizeBuiltInItem({
+        source: node.source,
+        id: node.item.id,
+        name: node.item.name,
+        author: localizeLabel(node.item.author),
+        description: buildLocalizedSummary({
+          type: node.source.type,
+          sourceLabel: node.source.label,
+          author: node.item.author,
+          tags: node.item.tags
+        }),
+        originalDescription: node.item.description,
+        tags: node.item.tags,
+        thumbnailUrl: node.item.thumbnailUrl ? buildBuiltInImageUrl(node.source.id, node.item.id, "thumb") : "",
+        imageUrl: node.item.thumbnailUrl ? buildBuiltInImageUrl(node.source.id, node.item.id, "full") : "",
+        adult: false,
+        warnings: [],
+        sourceUrl: node.item.sourceUrl
+      }),
+      detail: payload,
+      cardBuffer: card?.buffer ?? null,
+      cardContentType: card?.contentType ?? "",
+      downloadUrl: node.item.pngPath ? githubRawUrl(node.source, node.item.pngPath) : "",
+      sourceInfo: {
+        name: node.source.label,
+        url: node.item.sourceUrl,
+        license: node.source.license
+      }
+    };
+  }
+
+  if (!normalizeExploreBaseUrl(baseUrl)) {
+    throw new Error("还没有配置探索来源。请设置 LUMENTALE_EXPLORE_BASE_URL。");
+  }
+
+  const detail = await fetchExploreJson({
+    baseUrl,
+    path: `/api/character/${encodeURIComponent(source)}/${encodeURIComponent(id)}`,
+    fetchImpl
+  });
+  const item = normalizeExploreItem({ item: detail, baseUrl });
+
+  let cardBuffer = null;
+  let cardContentType = "";
+  let downloadUrl = "";
+  try {
+    const card = await fetchExploreBuffer({
+      baseUrl,
+      path: `/api/card/${encodeURIComponent(source)}/${encodeURIComponent(id)}`,
+      fetchImpl
+    });
+    cardBuffer = card.buffer;
+    cardContentType = card.contentType;
+    downloadUrl = exploreCardUrl(baseUrl, source, id);
+  } catch {
+    cardBuffer = null;
+  }
+
+  return {
+    item,
+    detail,
+    cardBuffer,
+    cardContentType,
+    downloadUrl,
+    sourceInfo: {
+      name: `Char Archive / ${source}`,
+      url: exploreSourceUrl(baseUrl, source, id),
+      license: item.license || undefined
+    }
+  };
+};
+
+export const fetchExploreImageAsset = async ({ baseUrl, source, id, hash, fetchImpl = fetch }) => {
+  if (source && builtinSourceMap.has(source)) {
+    const node = await getGithubNodeById(source, id, fetchImpl);
+    if (!node.item.pngPath) {
+      throw new Error("这个探索条目没有预览图。");
+    }
+    return fetchBufferAbsolute(githubRawUrl(node.source, node.item.pngPath), fetchImpl);
+  }
+
+  if (!hash) {
+    throw new Error("缺少图像标识。");
+  }
+
+  return fetchExploreBuffer({
+    baseUrl,
+    path: `/image/${encodeURIComponent(hash)}`,
+    fetchImpl
+  });
+};
