@@ -125,6 +125,86 @@ test("searchExploreItems keeps multiple built-in items from the same category", 
   assert.equal(result.items.length, 2);
 });
 
+test("searchExploreItems hydrates built-in descriptions from item detail", async () => {
+  const fetchImpl = async (url) => {
+    const target = String(url);
+    if (target.includes("/git/trees/")) {
+      return new Response(
+        JSON.stringify({
+          tree: [{ path: "programming team/drstellaturing-llmexpert.json", type: "blob" }]
+        }),
+        { headers: { "content-type": "application/json" } }
+      );
+    }
+
+    return new Response(
+      JSON.stringify({
+        name: "Dr. Stella Turing",
+        description:
+          "A methodical LLM researcher who mentors users through experiments, debugging, and evaluation design.",
+        personality: "Methodical"
+      }),
+      { headers: { "content-type": "application/json" } }
+    );
+  };
+
+  const result = await searchExploreItems({
+    baseUrl: "",
+    query: "",
+    source: "github-teknium",
+    page: 1,
+    perPage: 24,
+    fetchImpl
+  });
+
+  assert.match(result.items[0].description, /methodical LLM researcher/i);
+});
+
+test("searchExploreItems keeps built-in tags aligned with detail tags", async () => {
+  const itemId = Buffer.from("programming team/drstellaturing-llmexpert", "utf8").toString("base64url");
+  const fetchImpl = async (url) => {
+    const target = String(url);
+    if (target.includes("/git/trees/")) {
+      return new Response(
+        JSON.stringify({
+          tree: [{ path: "programming team/drstellaturing-llmexpert.json", type: "blob" }]
+        }),
+        { headers: { "content-type": "application/json" } }
+      );
+    }
+
+    return new Response(
+      JSON.stringify({
+        name: "Dr. Stella Turing",
+        description: "A female LLM researcher and engineer guiding users through lab experiments and evaluation quests.",
+        personality: "Warm and methodical",
+        world_scenario: "A sci-fi lab full of tests",
+        first_mes: "Hello there."
+      }),
+      { headers: { "content-type": "application/json" } }
+    );
+  };
+
+  const [searchResult, detail] = await Promise.all([
+    searchExploreItems({
+      baseUrl: "",
+      query: "",
+      source: "github-teknium",
+      page: 1,
+      perPage: 24,
+      fetchImpl
+    }),
+    fetchExploreItemDetail({
+      baseUrl: "",
+      source: "github-teknium",
+      id: itemId,
+      fetchImpl
+    })
+  ]);
+
+  assert.deepEqual(searchResult.items[0].tags, detail.item.tags);
+});
+
 test("fetchExploreItemDetail resolves GitHub JSON character cards", async () => {
   const fetchImpl = async (url) => {
     const target = String(url);
@@ -153,4 +233,5 @@ test("fetchExploreItemDetail resolves GitHub JSON character cards", async () => 
   assert.equal(detail.item.name, "Dr. Stella Turing");
   assert.equal(detail.detail.firstMessage, "Hello there.");
   assert.equal(detail.detail.scenario, "A lab full of evals");
+  assert.equal(detail.detail.description, "LLM researcher");
 });

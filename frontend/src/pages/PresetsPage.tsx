@@ -2,6 +2,7 @@ import { ChangeEvent, useEffect, useMemo, useState } from "react";
 import { Check, CheckCircle2, DownloadCloud, Eye, EyeOff, Plus, Save, SlidersHorizontal, Sparkles, Trash2 } from "lucide-react";
 import { api } from "../lib/api";
 import type { Preset, Provider, ProviderModel } from "../lib/types";
+import { useAutoDismissMessage } from "../lib/useAutoDismissMessage";
 
 type PresetsPageProps = {
   providers: Provider[];
@@ -17,8 +18,8 @@ export function PresetsPage({ providers, presets, onPresetsUpdate }: PresetsPage
   const [providerModels, setProviderModels] = useState<ProviderModel[]>([]);
   const [loadingModels, setLoadingModels] = useState(false);
   const [testingChat, setTestingChat] = useState(false);
-  const [modelsNotice, setModelsNotice] = useState("");
-  const [saveNotice, setSaveNotice] = useState("");
+  const [modelsNotice, setModelsNotice] = useAutoDismissMessage();
+  const [saveNotice, setSaveNotice] = useAutoDismissMessage();
   const [showApiKey, setShowApiKey] = useState(false);
   const [providerSelectionMode, setProviderSelectionMode] = useState(false);
   const [presetSelectionMode, setPresetSelectionMode] = useState(false);
@@ -51,6 +52,8 @@ export function PresetsPage({ providers, presets, onPresetsUpdate }: PresetsPage
     temperature: 0.7,
     topP: 0.9,
     maxTokens: 1024,
+    frequencyPenalty: 0,
+    presencePenalty: 0,
     active: true
   });
 
@@ -94,7 +97,11 @@ export function PresetsPage({ providers, presets, onPresetsUpdate }: PresetsPage
             ? {
                 ...preset,
                 [field]:
-                  field === "temperature" || field === "topP" || field === "maxTokens"
+                  field === "temperature" ||
+                  field === "topP" ||
+                  field === "maxTokens" ||
+                  field === "frequencyPenalty" ||
+                  field === "presencePenalty"
                     ? Number(event.target.value)
                     : event.target.value
               }
@@ -109,10 +116,16 @@ export function PresetsPage({ providers, presets, onPresetsUpdate }: PresetsPage
     );
   };
 
+  const applySavedDrafts = (updatedProviders: Provider[], updatedPresets: Preset[]) => {
+    setDraftProviders(updatedProviders);
+    setDraftPresets(updatedPresets);
+    onPresetsUpdate(updatedProviders, updatedPresets);
+  };
+
   const save = async () => {
     try {
       const updated = await api.savePresets(draftProviders, draftPresets);
-      onPresetsUpdate(updated.providers, updated.presets);
+      applySavedDrafts(updated.providers, updated.presets);
       setSaveNotice("已保存渠道与预设");
     } catch (error) {
       setSaveNotice(error instanceof Error ? error.message : "保存失败");
@@ -126,6 +139,7 @@ export function PresetsPage({ providers, presets, onPresetsUpdate }: PresetsPage
       type: "openai-compatible",
       baseUrl: "http://localhost:11434/v1",
       apiKey: "",
+      group: "",
       enabled: false
     };
     setDraftProviders((current) => [...current, created]);
@@ -144,26 +158,34 @@ export function PresetsPage({ providers, presets, onPresetsUpdate }: PresetsPage
       temperature: 0.7,
       topP: 0.9,
       maxTokens: 1024,
+      frequencyPenalty: 0,
+      presencePenalty: 0,
       active: draftPresets.length === 0
     };
     setDraftPresets((current) => [...current, created]);
     setSelectedPresetId(created.id);
   };
 
-  const removePreset = () => {
+  const removePreset = async () => {
     if (!selectedPreset) return;
     const confirmed = window.confirm(`删除预设「${selectedPreset.name}」？`);
     if (!confirmed) return;
 
-    setDraftPresets((current) => {
-      let next = current.filter((preset) => preset.id !== selectedPreset.id);
-      if (next.length === 0 && selectedProvider) {
-        next = [buildDefaultPreset(selectedProvider)];
-      } else if (selectedPreset.active && next[0]) {
-        next[0] = { ...next[0], active: true };
-      }
-      return next;
-    });
+    let nextPresets = draftPresets.filter((preset) => preset.id !== selectedPreset.id);
+    if (nextPresets.length === 0 && selectedProvider) {
+      nextPresets = [buildDefaultPreset(selectedProvider)];
+    } else if (selectedPreset.active && nextPresets[0]) {
+      nextPresets[0] = { ...nextPresets[0], active: true };
+    }
+
+    try {
+      const updated = await api.savePresets(draftProviders, nextPresets);
+      applySavedDrafts(updated.providers, updated.presets);
+      setSelectedPresetId(updated.presets[0]?.id ?? "");
+      setSaveNotice(`已删除预设「${selectedPreset.name}」`);
+    } catch (error) {
+      setSaveNotice(error instanceof Error ? error.message : "删除预设失败");
+    }
   };
 
   const toggleSelectedProvider = (providerId: string) => {
@@ -178,7 +200,7 @@ export function PresetsPage({ providers, presets, onPresetsUpdate }: PresetsPage
     );
   };
 
-  const removeSelectedProviders = () => {
+  const removeSelectedProviders = async () => {
     if (selectedProviderIds.length === 0) return;
     const confirmed = window.confirm(`删除已选中的 ${selectedProviderIds.length} 个渠道？其关联预设也会一起删除。`);
     if (!confirmed) return;
@@ -196,40 +218,53 @@ export function PresetsPage({ providers, presets, onPresetsUpdate }: PresetsPage
       nextPresets[0] = { ...nextPresets[0], active: true };
     }
 
-    setDraftProviders(nextProviders);
-    setDraftPresets(nextPresets);
+    try {
+      const updated = await api.savePresets(nextProviders, nextPresets);
+      applySavedDrafts(updated.providers, updated.presets);
 
-    if (selectedProviderIds.includes(selectedProviderId)) {
-      const fallback = nextProviders[0];
-      setSelectedProviderId(fallback?.id ?? "");
-      setProviderModels([]);
-      setModelsNotice("");
+      if (selectedProviderIds.includes(selectedProviderId)) {
+        const fallback = updated.providers[0];
+        setSelectedProviderId(fallback?.id ?? "");
+        setProviderModels([]);
+        setModelsNotice("");
+      }
+
+      if (!updated.presets.some((preset) => preset.id === selectedPresetId)) {
+        setSelectedPresetId(updated.presets[0]?.id ?? "");
+      }
+
+      setProviderSelectionMode(false);
+      setSelectedProviderIds([]);
+      setSaveNotice(`已删除 ${selectedProviderIds.length} 个渠道`);
+    } catch (error) {
+      setSaveNotice(error instanceof Error ? error.message : "删除渠道失败");
     }
-
-    if (!nextPresets.some((preset) => preset.id === selectedPresetId)) {
-      setSelectedPresetId(nextPresets[0]?.id ?? "");
-    }
-
-    setProviderSelectionMode(false);
-    setSelectedProviderIds([]);
   };
 
-  const removeSelectedPresets = () => {
+  const removeSelectedPresets = async () => {
     if (selectedPresetIds.length === 0) return;
     const confirmed = window.confirm(`删除已选中的 ${selectedPresetIds.length} 个预设？`);
     if (!confirmed) return;
 
-    setDraftPresets((current) => {
-      let next = current.filter((preset) => !selectedPresetIds.includes(preset.id));
-      if (next.length === 0 && (selectedProvider ?? draftProviders[0])) {
-        next = [buildDefaultPreset(selectedProvider ?? draftProviders[0])];
-      } else if (!next.some((preset) => preset.active) && next[0]) {
-        next[0] = { ...next[0], active: true };
+    let nextPresets = draftPresets.filter((preset) => !selectedPresetIds.includes(preset.id));
+    if (nextPresets.length === 0 && (selectedProvider ?? draftProviders[0])) {
+      nextPresets = [buildDefaultPreset(selectedProvider ?? draftProviders[0])];
+    } else if (!nextPresets.some((preset) => preset.active) && nextPresets[0]) {
+      nextPresets[0] = { ...nextPresets[0], active: true };
+    }
+
+    try {
+      const updated = await api.savePresets(draftProviders, nextPresets);
+      applySavedDrafts(updated.providers, updated.presets);
+      setSelectedPresetIds([]);
+      setPresetSelectionMode(false);
+      if (!updated.presets.some((preset) => preset.id === selectedPresetId)) {
+        setSelectedPresetId(updated.presets[0]?.id ?? "");
       }
-      return next;
-    });
-    setSelectedPresetIds([]);
-    setPresetSelectionMode(false);
+      setSaveNotice(`已删除 ${selectedPresetIds.length} 个预设`);
+    } catch (error) {
+      setSaveNotice(error instanceof Error ? error.message : "删除预设失败");
+    }
   };
 
   const fetchModels = async () => {
@@ -278,12 +313,14 @@ export function PresetsPage({ providers, presets, onPresetsUpdate }: PresetsPage
       name: model.label || model.id,
       providerId: selectedProvider.id,
       providerName: selectedProvider.name,
-      model: model.id,
-      temperature: 0.7,
-      topP: 0.9,
-      maxTokens: 1024,
-      active: draftPresets.length === 0
-    };
+        model: model.id,
+        temperature: 0.7,
+        topP: 0.9,
+        maxTokens: 1024,
+        frequencyPenalty: 0,
+        presencePenalty: 0,
+        active: draftPresets.length === 0
+      };
     setDraftPresets((current) => [created, ...current]);
     setSelectedPresetId(created.id);
     setModelsNotice(`已导入 ${model.id}`);
@@ -303,6 +340,8 @@ export function PresetsPage({ providers, presets, onPresetsUpdate }: PresetsPage
         temperature: 0.7,
         topP: 0.9,
         maxTokens: 1024,
+        frequencyPenalty: 0,
+        presencePenalty: 0,
         active: false
       }));
 
@@ -471,6 +510,10 @@ export function PresetsPage({ providers, presets, onPresetsUpdate }: PresetsPage
                     </button>
                   </span>
                 </label>
+                <label>
+                  Group
+                  <input value={selectedProvider.group ?? ""} onChange={updateProvider("group")} placeholder="例如 codex-pro" />
+                </label>
                 <label className="provider-toggle-row">
                   <input
                     type="checkbox"
@@ -599,6 +642,28 @@ export function PresetsPage({ providers, presets, onPresetsUpdate }: PresetsPage
                     step="64"
                     value={selectedPreset.maxTokens}
                     onChange={updatePreset("maxTokens")}
+                  />
+                </label>
+                <label className="range-line">
+                  <span className="range-head"><span>Frequency Penalty</span><strong>{selectedPreset.frequencyPenalty.toFixed(2)}</strong></span>
+                  <input
+                    type="range"
+                    min="-2"
+                    max="2"
+                    step="0.01"
+                    value={selectedPreset.frequencyPenalty}
+                    onChange={updatePreset("frequencyPenalty")}
+                  />
+                </label>
+                <label className="range-line">
+                  <span className="range-head"><span>Presence Penalty</span><strong>{selectedPreset.presencePenalty.toFixed(2)}</strong></span>
+                  <input
+                    type="range"
+                    min="-2"
+                    max="2"
+                    step="0.01"
+                    value={selectedPreset.presencePenalty}
+                    onChange={updatePreset("presencePenalty")}
                   />
                 </label>
               </div>

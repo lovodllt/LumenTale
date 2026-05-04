@@ -4,6 +4,7 @@ import { useNavigate, useParams } from "react-router-dom";
 import { EmptyState } from "../components/Shell";
 import { api, downloadJson } from "../lib/api";
 import type { Worldbook } from "../lib/types";
+import { useAutoDismissMessage } from "../lib/useAutoDismissMessage";
 import worldArchive from "../assets/covers/world-archive.svg";
 import worldCampus from "../assets/covers/world-campus.svg";
 
@@ -21,7 +22,7 @@ export function WorldbooksPage({ worldbooks, onWorldbookUpdate, onRefresh }: Wor
   const fileInputRef = useRef<HTMLInputElement>(null);
   const selected = worldbooks.find((book) => book.id === worldbookId);
   const [draft, setDraft] = useState<Worldbook | null>(selected ?? null);
-  const [notice, setNotice] = useState("");
+  const [notice, setNotice] = useAutoDismissMessage();
   const [query, setQuery] = useState("");
   const [activeTab, setActiveTab] = useState(tabs[0]);
   const [inspectQuery, setInspectQuery] = useState("");

@@ -16,6 +16,7 @@ import {
 import { Link, useNavigate, useParams } from "react-router-dom";
 import { api, downloadJson } from "../lib/api";
 import type { Asset, Conversation, Preset, WorldPack, Worldbook } from "../lib/types";
+import { useAutoDismissMessage } from "../lib/useAutoDismissMessage";
 import { AssetPickerModal } from "../components/AssetPickerModal";
 import worldArchive from "../assets/covers/world-archive.svg";
 import worldCampus from "../assets/covers/world-campus.svg";
@@ -51,7 +52,7 @@ export function WorldPacksPage({
   const [query, setQuery] = useState("");
   const [activeTab, setActiveTab] = useState(tabs[0]);
   const [inspectQuery, setInspectQuery] = useState("");
-  const [notice, setNotice] = useState("");
+  const [notice, setNotice] = useAutoDismissMessage();
   const [selectionMode, setSelectionMode] = useState(false);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [showAssetPicker, setShowAssetPicker] = useState(false);

@@ -3,6 +3,7 @@ import { Database, Download, HardDrive, Image, MessageSquare, Palette, RefreshCc
 import { Link } from "react-router-dom";
 import { api, downloadJson } from "../lib/api";
 import type { Asset, Character, Conversation, Preset, Provider, SystemStatus, WorldPack, Worldbook } from "../lib/types";
+import { useAutoDismissMessage } from "../lib/useAutoDismissMessage";
 
 type ThemeMode = "light" | "dark" | "system";
 type DensityMode = "comfortable" | "compact";
@@ -72,9 +73,9 @@ export function SettingsPage({
   const [activeSection, setActiveSection] = useState<SettingsSection>("appearance");
   const [selectedPresetId, setSelectedPresetId] = useState(presets.find((preset) => preset.active)?.id ?? presets[0]?.id ?? "");
   const [status, setStatus] = useState<SystemStatus | null>(null);
-  const [statusNotice, setStatusNotice] = useState("");
-  const [modelNotice, setModelNotice] = useState("");
-  const [maintenanceNotice, setMaintenanceNotice] = useState("");
+  const [statusNotice, setStatusNotice] = useAutoDismissMessage();
+  const [modelNotice, setModelNotice] = useAutoDismissMessage();
+  const [maintenanceNotice, setMaintenanceNotice] = useAutoDismissMessage();
   const [workingAction, setWorkingAction] = useState("");
 
   useEffect(() => {
@@ -373,12 +374,20 @@ export function SettingsPage({
                 </div>
                 <div className="settings-stat-list">
                   <div>
+                    <span>数据目录</span>
+                    <strong>{status?.dataRoot ?? "用户数据目录"}</strong>
+                  </div>
+                  <div>
                     <span>主数据文件</span>
-                    <strong>{status?.dataPath ?? "backend/data/store.json"}</strong>
+                    <strong>{status?.dataPath ?? "用户数据目录/store.json"}</strong>
+                  </div>
+                  <div>
+                    <span>密钥配置文件</span>
+                    <strong>{status?.providerSecretsPath ?? "用户数据目录/provider-secrets.json"}</strong>
                   </div>
                   <div>
                     <span>上传图片目录</span>
-                    <strong>{status?.uploadsPath ?? "backend/data/uploads"}</strong>
+                    <strong>{status?.uploadsPath ?? "用户数据目录/uploads"}</strong>
                   </div>
                   <div>
                     <span>部署模式</span>
@@ -416,6 +425,7 @@ export function SettingsPage({
                     <Upload size={16} /> {workingAction === "backup-import" ? "导入中..." : "导入备份"}
                   </button>
                 </div>
+                <div className="muted-note">完整备份不包含渠道密钥，密钥独立保存在本机私有目录。</div>
                 {maintenanceNotice && <div className="inline-notice">{maintenanceNotice}</div>}
               </section>
             </div>

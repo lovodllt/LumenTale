@@ -4,5 +4,4 @@ dist/
 *.log
 .lumentale-*.pid
 .lumentale-*.log
-backend/data/store.json
-backend/data/uploads/
+backend/data/

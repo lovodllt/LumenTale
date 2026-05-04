@@ -153,6 +153,9 @@ export const parsePngCharacterCard = (buffer) => {
 export const normalizeCharacter = (payload) => {
   const data = payload.data ?? payload;
   const name = data.name ?? payload.name ?? "未命名角色";
+  const promptPrefix = data.promptPrefix ?? data.system_prompt_prefix ?? data.systemPromptPrefix ?? "";
+  const promptNotes = data.promptNotes ?? data.prompt_notes ?? data.system_prompt ?? data.systemPrompt ?? "";
+  const promptSuffix = data.promptSuffix ?? data.system_prompt_suffix ?? data.systemPromptSuffix ?? "";
 
   return {
     id: randomUUID(),
@@ -161,9 +164,15 @@ export const normalizeCharacter = (payload) => {
     description: data.description ?? "",
     personality: data.personality ?? "",
     scenario: data.scenario ?? data.world_scenario ?? "",
+    promptPrefix,
+    promptNotes,
+    promptSuffix,
     firstMessage: data.first_mes ?? data.firstMessage ?? data.greeting ?? "",
     exampleDialog: data.mes_example ?? data.exampleDialog ?? "",
-    tags: suggestCharacterTags(payload),
+    tags: normalizeTags([
+      ...normalizeTags(data.tags ?? payload.tags ?? []),
+      ...suggestCharacterTags(payload)
+    ]),
     avatarColor: "#8fb8c9",
     sourceFormat: payload.spec ?? data.spec ?? "json",
     createdAt: now(),

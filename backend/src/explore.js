@@ -1,4 +1,4 @@
-import { inferDescriptiveTags, normalizeTags } from "./importers.js";
+import { inferDescriptiveTags, normalizeTags, suggestCharacterTags } from "./importers.js";
 
 const adultPatterns = [/18\+|adult|nsfw|spicy|mature|explicit|sexual/i];
 
@@ -130,6 +130,72 @@ const localizeTags = (tags = []) =>
     .map(localizeLabel)
     .filter((tag) => tag !== "原创" && tag !== "原创内容" && tag.toLowerCase() !== "original content");
 
+const condenseDescriptionText = (value = "", limit = 320) => {
+  const normalized = cleanString(value).replace(/\s+/g, " ");
+  if (!normalized) return "";
+  if (normalized.length <= limit) return normalized;
+
+  const clipped = normalized.slice(0, limit);
+  const lastSentence = Math.max(
+    clipped.lastIndexOf("。"),
+    clipped.lastIndexOf("！"),
+    clipped.lastIndexOf("？"),
+    clipped.lastIndexOf(". "),
+    clipped.lastIndexOf("! "),
+    clipped.lastIndexOf("? ")
+  );
+
+  if (lastSentence >= Math.floor(limit * 0.45)) {
+    return clipped.slice(0, lastSentence + 1).trim();
+  }
+
+  return `${clipped.trim()}...`;
+};
+
+export const condenseRenderableDescription = (value = "", limit = 220) => {
+  const normalized = cleanString(value)
+    .replace(/```[\s\S]*?```/g, " ")
+    .replace(/`([^`]+)`/g, "$1")
+    .replace(/!\[[^\]]*]\([^)]+\)/g, " ")
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
+    .replace(/<\/?[^>]+>/g, " ")
+    .replace(/^#{1,6}\s+/gm, "")
+    .replace(/[*_~>-]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+
+  return condenseDescriptionText(normalized, limit);
+};
+
+export const hasCjkText = (value = "") => /[\u3400-\u9fff]/.test(String(value ?? ""));
+
+export const buildExploreCardName = (value = "") => {
+  const normalized = cleanString(value);
+  if (!normalized) return "未命名条目";
+  return normalized.split(/\s+-\s+| — | – /)[0].trim() || normalized;
+};
+
+export const extractBackgroundSummary = (value = "", limit = 120) => {
+  const normalized = String(value ?? "").replace(/\r/g, "");
+  const headingPattern =
+    /(?:^|\n)(?:#{1,6}\s*(?:Description and Background|Background|描述与背景|背景设定|简介|角色背景)\s*\n)([\s\S]*?)(?=\n#{1,6}\s|\n<[^>]+>|$)/i;
+  const headingMatch = normalized.match(headingPattern);
+  const inlineHeadingMatch =
+    headingMatch?.[1]
+      ? null
+      : normalized.match(/(?:Description and Background|Background|描述与背景|背景设定|简介|角色背景)\s*[:：]?\s*([\s\S]*)$/i);
+  const source = headingMatch?.[1] ?? inlineHeadingMatch?.[1] ?? normalized;
+  const measurementHeavy =
+    /(?:Vitals?\s*&\s*Measurements|Body measurements|身体尺寸|生命体征和测量|胸围|腰围|臀围|罩杯|下胸围|脚尺码|身高)/i.test(source);
+  const descriptionBlockMatch = measurementHeavy
+    ? normalized.match(
+        /(?:^|\n)(?:#{1,6}\s*(?:Description|描述)\s*\n)([\s\S]*?)(?=\n#{1,6}\s|\n<[^>]+>|$)/i
+      )
+    : null;
+  const preferredSource = descriptionBlockMatch?.[1] ?? source;
+  return condenseRenderableDescription(preferredSource, limit);
+};
+
 const buildLocalizedSummary = ({ type, sourceLabel, author = "", tags = [] }) => {
   const category = localizeTags(tags).join(" / ");
   const localizedAuthor = localizeLabel(author);
@@ -152,6 +218,19 @@ const buildExploreTags = (payload = {}, fallbackTags = []) => {
   return localizeTags(fallbackTags)
     .filter((tag) => !/^(character cards|world books)$/i.test(tag))
     .slice(0, 4);
+};
+
+const buildCharacterExploreTags = (payload = {}, fallbackTags = []) => {
+  const normalized = suggestCharacterTags({
+    ...payload,
+    tags: compactStrings(payload.tags, fallbackTags)
+  }).filter((tag) => tag !== "18+");
+
+  if (normalized.length > 0) {
+    return normalized;
+  }
+
+  return buildExploreTags(payload, fallbackTags);
 };
 
 const filterExploreItemsByTags = (items = [], tags = []) => {
@@ -241,15 +320,13 @@ export const normalizeExploreItem = ({ item, baseUrl, importedUrls = new Set() }
   const author = cleanString(item.author ?? item.creator ?? item.created_by);
   const originalDescription = exploreDescription(item);
   const sourceLabel = localizeLabel(source);
-  const tags = buildExploreTags(
-    {
-      ...item,
-      name: exploreName(item),
-      description: originalDescription,
-      author
-    },
-    rawTags
-  );
+  const tagPayload = {
+    ...item,
+    name: exploreName(item),
+    description: originalDescription,
+    author
+  };
+  const tags = type === "worldbook" ? buildExploreTags(tagPayload, rawTags) : buildCharacterExploreTags(tagPayload, rawTags);
 
   return {
     id,
@@ -524,10 +601,38 @@ export const searchExploreItems = async ({
   const pages = Math.max(1, Math.ceil(total / safePerPage));
   const currentPage = Math.min(safePage, pages);
   const start = (currentPage - 1) * safePerPage;
+  const pagedItems = ordered.slice(start, start + safePerPage);
+  const hydratedItems = await Promise.all(
+    pagedItems.map(async (item) => {
+      if (!builtinSourceMap.has(item.source)) {
+        return item;
+      }
+
+      try {
+        const detail = await fetchExploreItemDetail({
+          baseUrl: normalizedBaseUrl,
+          source: item.source,
+          id: item.id,
+          importedUrls,
+          fetchImpl
+        });
+
+        return {
+          ...item,
+          description: detail.detail.description || item.description,
+          originalDescription: detail.detail.originalDescription || item.originalDescription,
+          tags: detail.item.tags,
+          adult: detail.item.adult
+        };
+      } catch {
+        return item;
+      }
+    })
+  );
 
   return {
     configured: hasExploreSources(normalizedBaseUrl),
-    items: ordered.slice(start, start + safePerPage),
+    items: hydratedItems,
     availableTags,
     total,
     page: currentPage,
@@ -565,6 +670,20 @@ const deriveGithubDetail = ({ source, item, payload, importedUrls = new Set() })
     },
     rawTags
   );
+  const normalizedCharacterTags = source.type === "worldbook"
+    ? tags
+    : buildCharacterExploreTags(
+        {
+          ...data,
+          name: cleanString(data.name) || item.name,
+          description: descriptionText,
+          author,
+          first_mes: cleanString(data.first_mes ?? data.firstMessage ?? data.greeting),
+          personality: cleanString(data.personality),
+          scenario: cleanString(data.scenario ?? data.world_scenario)
+        },
+        rawTags
+      );
 
   return {
     item: normalizeBuiltInItem({
@@ -574,10 +693,10 @@ const deriveGithubDetail = ({ source, item, payload, importedUrls = new Set() })
       author: localizeLabel(author),
       description: listSummary,
       originalDescription: descriptionText,
-      tags,
+      tags: normalizedCharacterTags,
       thumbnailUrl: item.thumbnailUrl ? buildBuiltInImageUrl(source.id, item.id, "thumb") : "",
       imageUrl: item.thumbnailUrl ? buildBuiltInImageUrl(source.id, item.id, "full") : "",
-      adult: isAdultExploreItem({ ...payload, tags, warnings }),
+      adult: isAdultExploreItem({ ...payload, tags: normalizedCharacterTags, warnings }),
       warnings,
       sourceUrl: item.sourceUrl,
       imported: importedUrls.has(item.sourceUrl)

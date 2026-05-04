@@ -1,10 +1,12 @@
 import { ChangeEvent, useEffect, useMemo, useRef, useState } from "react";
-import { Check, Download, Import, Languages, LayoutGrid, List, MessageSquarePlus, Plus, Save, Search, SlidersHorizontal, Tags, Trash2, X } from "lucide-react";
+import { Check, Download, Image, Import, Languages, LayoutGrid, List, LoaderCircle, MessageSquarePlus, Plus, Search, SlidersHorizontal, Tags, Trash2, WandSparkles, X } from "lucide-react";
 import { useNavigate, useParams } from "react-router-dom";
 import { api, downloadJson } from "../lib/api";
 import type { Asset, Character } from "../lib/types";
+import { useAutoDismissMessage } from "../lib/useAutoDismissMessage";
 import { AssetPickerModal } from "../components/AssetPickerModal";
 import { Avatar } from "../components/Shell";
+import { RichText } from "../components/RichText";
 import characterMoon from "../assets/covers/character-moon.svg";
 import characterEmber from "../assets/covers/character-ember.svg";
 import characterRain from "../assets/covers/character-rain.svg";
@@ -16,8 +18,22 @@ type CharactersPageProps = {
   onRefresh: () => Promise<void>;
 };
 
-const tabs = ["基本信息", "提示词", "开场白", "示例对话", "来源", "导出"];
+const tabs = ["基本信息", "提示词", "开场白"];
 const characterCovers = [characterMoon, characterEmber, characterRain];
+const descriptionModes = ["编辑", "预览"] as const;
+const openingModes = ["编辑", "预览"] as const;
+const detailDateFormatter = new Intl.DateTimeFormat("zh-CN", {
+  month: "2-digit",
+  day: "2-digit",
+  hour: "2-digit",
+  minute: "2-digit"
+});
+
+const formatCharacterDetailTime = (value?: string) => {
+  if (!value) return "未记录";
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? "未记录" : detailDateFormatter.format(date);
+};
 
 export function CharactersPage({ characters, assets, onCharacterUpdate, onRefresh }: CharactersPageProps) {
   const { characterId } = useParams();
@@ -27,15 +43,37 @@ export function CharactersPage({ characters, assets, onCharacterUpdate, onRefres
   const [activeTab, setActiveTab] = useState(tabs[0]);
   const selected = characters.find((character) => character.id === characterId);
   const [draft, setDraft] = useState<Character | null>(selected ?? null);
-  const [notice, setNotice] = useState("");
+  const [notice, setNotice] = useAutoDismissMessage();
   const [selectionMode, setSelectionMode] = useState(false);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [showAssetPicker, setShowAssetPicker] = useState(false);
   const [tagInput, setTagInput] = useState("");
+  const [tagPickerOpen, setTagPickerOpen] = useState(false);
+  const [descriptionMode, setDescriptionMode] = useState<(typeof descriptionModes)[number]>("编辑");
+  const [openingMode, setOpeningMode] = useState<(typeof openingModes)[number]>("编辑");
+  const [avatarLightboxOpen, setAvatarLightboxOpen] = useState(false);
+  const [savingDraft, setSavingDraft] = useState(false);
+  const [autoTagging, setAutoTagging] = useState(false);
+  const [translating, setTranslating] = useState(false);
+  const lastSavedDraftRef = useRef<string>("");
+
+  const normalizeCharacterDraft = (character: Character | null) =>
+    character
+      ? {
+          ...character,
+          promptPrefix: character.promptPrefix ?? "",
+          promptNotes: character.promptNotes ?? character.personality ?? "",
+          promptSuffix: character.promptSuffix ?? character.scenario ?? ""
+        }
+      : null;
 
   useEffect(() => {
-    setDraft(selected ?? null);
+    setDraft(normalizeCharacterDraft(selected ?? null));
   }, [selected?.id]);
+
+  useEffect(() => {
+    lastSavedDraftRef.current = selected ? JSON.stringify(normalizeCharacterDraft(selected)) : "";
+  }, [selected?.id, selected?.updatedAt]);
 
   const filtered = useMemo(
     () =>
@@ -56,13 +94,14 @@ export function CharactersPage({ characters, assets, onCharacterUpdate, onRefres
   );
 
   const openCharacter = (character: Character) => {
-    setDraft(character);
+    setDraft(normalizeCharacterDraft(character));
     setActiveTab(tabs[0]);
     navigate(`/characters/${character.id}`);
   };
 
   const closeCharacter = () => {
     setDraft(null);
+    setAvatarLightboxOpen(false);
     navigate("/characters");
   };
 
@@ -71,14 +110,33 @@ export function CharactersPage({ characters, assets, onCharacterUpdate, onRefres
     setDraft({ ...draft, [field]: event.target.value });
   };
 
-  const save = async () => {
+  useEffect(() => {
     if (!draft) return;
-    const updated = await api.saveCharacter(draft);
+    const serialized = JSON.stringify(draft);
+    if (serialized === lastSavedDraftRef.current) return;
+    const timer = window.setTimeout(async () => {
+      try {
+        setSavingDraft(true);
+        const updated = await api.saveCharacter(draft);
+        lastSavedDraftRef.current = JSON.stringify(normalizeCharacterDraft(updated));
+        onCharacterUpdate(updated);
+        setDraft(normalizeCharacterDraft(updated));
+      } finally {
+        setSavingDraft(false);
+      }
+    }, 420);
+    return () => window.clearTimeout(timer);
+  }, [draft]);
+
+  const persistTags = async (nextTags: string[]) => {
+    if (!draft) return;
+    const updated = await api.saveCharacter({ ...draft, tags: nextTags });
     onCharacterUpdate(updated);
-    setNotice("已保存角色卡");
+    setDraft(updated);
+    return updated;
   };
 
-  const addTag = () => {
+  const addTag = async () => {
     if (!draft) return;
     const next = tagInput.trim();
     if (!next || draft.tags.includes(next)) return;
@@ -86,33 +144,48 @@ export function CharactersPage({ characters, assets, onCharacterUpdate, onRefres
       setNotice("“原创”标签已停用，请使用更具体的角色或题材标签");
       return;
     }
-    if (draft.tags.length >= 6) {
-      setNotice("标签最多保留 6 个，请先删除一个再添加");
-      return;
-    }
-    setDraft({ ...draft, tags: [...draft.tags, next] });
+    await persistTags([...draft.tags, next]);
     setTagInput("");
+    setNotice("已添加标签");
   };
 
-  const removeTag = (tag: string) => {
+  const removeTag = async (tag: string) => {
     if (!draft) return;
-    setDraft({ ...draft, tags: draft.tags.filter((item) => item !== tag) });
+    await persistTags(draft.tags.filter((item) => item !== tag));
+    setNotice("已删除标签");
   };
 
   const autoTag = async () => {
     if (!draft) return;
-    const updated = await api.autoTagCharacter(draft.id);
-    onCharacterUpdate(updated);
-    setDraft(updated);
-    setNotice("已根据简介补全标签");
+    setAutoTagging(true);
+    try {
+      const updated = await api.autoTagCharacter(draft.id);
+      onCharacterUpdate(updated);
+      setDraft(normalizeCharacterDraft(updated));
+      lastSavedDraftRef.current = JSON.stringify(normalizeCharacterDraft(updated));
+      setNotice("已根据简介补全标签");
+    } finally {
+      setAutoTagging(false);
+    }
+  };
+
+  const openTagPicker = () => {
+    if (!draft) return;
+    setTagPickerOpen(true);
   };
 
   const translateCharacter = async () => {
     if (!draft) return;
-    const updated = await api.translateCharacter(draft.id);
-    onCharacterUpdate(updated);
-    setDraft(updated);
-    setNotice("已翻译角色名称与简介");
+    setTranslating(true);
+    try {
+      const updated = await api.translateCharacter(draft.id);
+      onCharacterUpdate(updated);
+      setDraft(normalizeCharacterDraft(updated));
+      lastSavedDraftRef.current = JSON.stringify(normalizeCharacterDraft(updated));
+      setNotice("已翻译角色名称与简介");
+    } finally {
+      setTranslating(false);
+    }
   };
 
   const startConversation = async () => {
@@ -142,12 +215,13 @@ export function CharactersPage({ characters, assets, onCharacterUpdate, onRefres
       subtitle: "角色卡",
       description: "在这里填写角色简介。",
       firstMessage: "你好，我在。",
+      promptNotes: "",
       tags: ["未整理"],
       avatarColor: "#6aa8a0"
     });
     onCharacterUpdate(created);
     navigate(`/characters/${created.id}`);
-    setDraft(created);
+    setDraft(normalizeCharacterDraft(created));
   };
 
   const importCharacter = async (event: ChangeEvent<HTMLInputElement>) => {
@@ -157,7 +231,7 @@ export function CharactersPage({ characters, assets, onCharacterUpdate, onRefres
     const created = await api.importCharacter(file, { translate });
     await onRefresh();
     navigate(`/characters/${created.id}`);
-    setDraft(created);
+    setDraft(normalizeCharacterDraft(created));
     setNotice(`已导入 ${created.name}`);
     event.target.value = "";
   };
@@ -182,6 +256,15 @@ export function CharactersPage({ characters, assets, onCharacterUpdate, onRefres
   };
 
   const avatarAssets = assets.filter((asset) => asset.kind === "character-avatar" || asset.kind === "background");
+  const filteredKnownTags = useMemo(
+    () =>
+      knownTags.filter((tag) =>
+        !draft?.tags.includes(tag) &&
+        (!tagInput.trim() || tag.toLowerCase().includes(tagInput.trim().toLowerCase()))
+      ).slice(0, 12),
+    [draft?.tags, knownTags, tagInput]
+  );
+  const updatedAtLabel = formatCharacterDetailTime(draft?.updatedAt);
 
   return (
     <div className="collection-page">
@@ -223,7 +306,7 @@ export function CharactersPage({ characters, assets, onCharacterUpdate, onRefres
             )}
           </div>
         </div>
-        {notice && <div className="inline-notice">{notice}</div>}
+        {notice && !draft && <div className="inline-notice">{notice}</div>}
 
         <div className="filterbar">
           <label>
@@ -263,26 +346,38 @@ export function CharactersPage({ characters, assets, onCharacterUpdate, onRefres
         <div className="modal-backdrop" role="dialog" aria-modal="true">
           <section className="floating-detail character-detail">
             <div className="detail-title">
-              <div>
+              <div className="detail-title-copy character-hero-copy">
                 <span className="library-kicker">角色卡</span>
-                <h2>{draft.name}</h2>
+                <div className="character-hero-heading">
+                  <h2>{draft.name}</h2>
+                </div>
               </div>
-              <div className="button-row">
-                <button className="ghost-button" onClick={startConversation}>
-                  <MessageSquarePlus size={16} /> 开始聊天
-                </button>
-                <button className="ghost-button" onClick={exportCharacter}>
-                  <Download size={16} /> 导出
-                </button>
-                <button className="danger-button" onClick={deleteCharacter}>
-                  <Trash2 size={16} /> 删除
-                </button>
-                <button className="primary-button" onClick={save}>
-                  <Save size={16} /> 保存
-                </button>
-                <button className="icon-button" onClick={closeCharacter} title="关闭">
-                  <X size={17} />
-                </button>
+              <div className="button-row character-detail-actions">
+                <div className="button-row character-action-cluster">
+                  <button className="primary-button" onClick={startConversation}>
+                    <MessageSquarePlus size={16} /> 开始聊天
+                  </button>
+                  <button className="ghost-button" onClick={exportCharacter}>
+                    <Download size={16} /> 导出
+                  </button>
+                  <button className="danger-button" onClick={deleteCharacter}>
+                    <Trash2 size={16} /> 删除
+                  </button>
+                </div>
+                <div className="button-row character-action-cluster compact">
+                  <button className="icon-button" type="button" onClick={() => setShowAssetPicker(true)} title="更换图片">
+                    <Image size={17} />
+                  </button>
+                  <button className="icon-button" type="button" onClick={autoTag} title="将调用当前预设模型进行自动标签" disabled={autoTagging}>
+                    {autoTagging ? <LoaderCircle size={17} className="message-loading-icon" /> : <WandSparkles size={17} />}
+                  </button>
+                  <button className="icon-button" type="button" onClick={translateCharacter} title="将调用当前预设模型进行翻译" disabled={translating}>
+                    {translating ? <LoaderCircle size={17} className="message-loading-icon" /> : <Languages size={17} />}
+                  </button>
+                  <button className="icon-button" onClick={closeCharacter} title="关闭">
+                    <X size={17} />
+                  </button>
+                </div>
               </div>
             </div>
 
@@ -294,110 +389,202 @@ export function CharactersPage({ characters, assets, onCharacterUpdate, onRefres
               ))}
             </div>
 
+            <div className="modal-notice-stack">
+              {notice && <div className="inline-notice modal-inline-notice">{notice}</div>}
+              {savingDraft && <div className="inline-notice modal-inline-notice saving-inline-notice">正在保存修改…</div>}
+            </div>
+
             <div className="detail-body">
               {activeTab === "基本信息" && (
-                <div className="overview-layout">
-                  <div className="avatar-editor overview-side">
-                    <Avatar name={draft.name} color={draft.avatarColor} imageUrl={draft.avatarUrl} />
-                    <button className="ghost-button" type="button" onClick={() => setShowAssetPicker(true)}>
-                      选择已上传头像
-                    </button>
-                    {draft.source && <small>来源：{draft.source.name}</small>}
-                  </div>
-                  <div className="form-grid one">
-                    <label>
-                      名称
-                      <input value={draft.name} onChange={updateDraft("name")} />
-                    </label>
-                    <label>
-                      副标题
-                      <input value={draft.subtitle} onChange={updateDraft("subtitle")} />
-                    </label>
-                    <label>
-                      描述
-                      <textarea value={draft.description} onChange={updateDraft("description")} />
-                    </label>
-                    <div className="entry-stack">
-                      <div className="button-row">
-                        <button className="ghost-button" type="button" onClick={autoTag}>
-                          <Tags size={16} /> 自动标签
-                        </button>
-                        <button className="ghost-button" type="button" onClick={translateCharacter}>
-                          <Languages size={16} /> 翻译名称与简介
+                <div className="overview-layout character-overview-layout">
+                  <div className="overview-side character-overview-side">
+                    <section className="character-side-card character-portrait-card">
+                      <button
+                        className="character-avatar-button"
+                        type="button"
+                        onClick={() => setAvatarLightboxOpen(true)}
+                        title="点击放大预览头像"
+                      >
+                        <Avatar name={draft.name} color={draft.avatarColor} imageUrl={draft.avatarUrl} />
+                      </button>
+                    </section>
+                    <div className="character-side-card tag-editor-card tag-editor-inline character-tag-rail">
+                      <div className="tag-flow-shell">
+                        {draft.tags.map((tag) => (
+                          <button className="tag-pill-button" key={tag} type="button" onClick={() => removeTag(tag)}>
+                            <span>{tag}</span>
+                            <X size={12} />
+                          </button>
+                        ))}
+                        <button className="tag-picker-trigger tag-picker-inline-trigger" type="button" onClick={openTagPicker} title="添加标签">
+                          <Plus size={12} />
                         </button>
                       </div>
-                      <label>
-                        标签
-                        <div className="meta-tags explore-selected-tags">
-                          {draft.tags.map((tag) => (
-                            <button className="tag-pill-button" key={tag} type="button" onClick={() => removeTag(tag)}>
-                              {tag}
-                              <X size={12} />
+                      {tagPickerOpen && (
+                        <div className="tag-picker-panel">
+                          <div className="tag-picker-composer">
+                            <details className="tag-picker-library">
+                              <summary className="tag-picker-library-toggle">
+                                <span>已有标签</span>
+                                <strong>{filteredKnownTags.length}</strong>
+                              </summary>
+                              {filteredKnownTags.length > 0 ? (
+                                <div className="tag-picker-options">
+                                  {filteredKnownTags.map((tag) => (
+                                    <button
+                                      key={tag}
+                                      className="tag-suggestion-pill"
+                                      type="button"
+                                      onClick={() => {
+                                        if (!draft) return;
+                                        if (draft.tags.includes(tag)) return;
+                                        void persistTags([...draft.tags, tag]);
+                                        setTagInput("");
+                                        setNotice("已添加标签");
+                                      }}
+                                    >
+                                      {tag}
+                                    </button>
+                                  ))}
+                                </div>
+                              ) : (
+                                <div className="tag-picker-empty">没有更多可选标签</div>
+                              )}
+                            </details>
+                            <div className="tag-picker-input-row">
+                              <label className="tag-picker-input-shell">
+                                <Tags size={15} />
+                                <input
+                                  value={tagInput}
+                                  onChange={(event) => setTagInput(event.target.value)}
+                                  onKeyDown={(event) => {
+                                    if (event.key === "Enter") {
+                                      event.preventDefault();
+                                      void addTag();
+                                    }
+                                  }}
+                                  placeholder="输入新标签"
+                                />
+                              </label>
+                              <button className="tag-picker-submit" type="button" onClick={() => void addTag()}>
+                                添加
+                              </button>
+                              <button className="icon-button tag-picker-close" type="button" onClick={() => setTagPickerOpen(false)} title="关闭">
+                                <X size={14} />
+                              </button>
+                            </div>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                    <section className="character-meta-card">
+                      <article className="character-hero-pill character-side-time-pill">
+                        <span>最后更新</span>
+                        <strong>{updatedAtLabel}</strong>
+                      </article>
+                    </section>
+                  </div>
+                  <div className="form-grid one character-main-column">
+                    <section className="character-tab-panel character-identity-panel">
+                      <div className="character-identity-grid compact">
+                        <label>
+                          名称
+                          <input className="character-name-input" value={draft.name} onChange={updateDraft("name")} />
+                        </label>
+                      </div>
+                    </section>
+                    <section className="entry-stack character-tab-panel character-description-panel">
+                      <div className="character-panel-head">
+                        <strong>角色描述</strong>
+                        <div className="button-row description-mode-toggle">
+                          {descriptionModes.map((mode) => (
+                            <button
+                              key={mode}
+                              className={descriptionMode === mode ? "primary-button" : "ghost-button"}
+                              type="button"
+                              onClick={() => setDescriptionMode(mode)}
+                            >
+                              {mode}
                             </button>
                           ))}
                         </div>
-                      </label>
-                      <div className="explore-tagbar">
-                        <label className="global-search">
-                          <Tags size={16} />
-                          <input
-                            value={tagInput}
-                            onChange={(event) => setTagInput(event.target.value)}
-                            onKeyDown={(event) => {
-                              if (event.key === "Enter") {
-                                event.preventDefault();
-                                addTag();
-                              }
-                            }}
-                            list="character-tag-options"
-                            placeholder="选择已有标签或手动输入"
-                          />
-                          <datalist id="character-tag-options">
-                            {knownTags.map((tag) => <option key={tag} value={tag} />)}
-                          </datalist>
-                        </label>
-                        <button className="ghost-button" type="button" onClick={addTag}>
-                          添加标签
-                        </button>
                       </div>
-                    </div>
+                      {descriptionMode === "编辑" ? (
+                        <textarea className="collapsible-textarea spacious-textarea" value={draft.description} onChange={updateDraft("description")} />
+                      ) : (
+                        <div className="character-rich-preview scroll-preview description-preview">
+                          <RichText content={draft.description} className="rich-copy" />
+                        </div>
+                      )}
+                    </section>
                   </div>
                 </div>
               )}
               {activeTab === "提示词" && (
                 <div className="form-grid one">
-                  <label>
-                    性格
-                    <textarea value={draft.personality} onChange={updateDraft("personality")} />
-                  </label>
-                  <label>
-                    场景
-                    <textarea value={draft.scenario} onChange={updateDraft("scenario")} />
-                  </label>
+                  <section className="character-tab-panel">
+                    <div className="character-panel-head">
+                      <strong>前置词</strong>
+                    </div>
+                    <textarea className="prompt-textarea" value={draft.promptPrefix ?? ""} onChange={updateDraft("promptPrefix")} />
+                  </section>
+                  <section className="character-tab-panel">
+                    <div className="character-panel-head">
+                      <strong>核心提示词</strong>
+                    </div>
+                    <textarea className="prompt-textarea prompt-textarea-main" value={draft.promptNotes ?? draft.personality ?? ""} onChange={updateDraft("promptNotes")} />
+                  </section>
+                  <section className="character-tab-panel">
+                    <div className="character-panel-head">
+                      <strong>后置词</strong>
+                    </div>
+                    <textarea className="prompt-textarea" value={draft.promptSuffix ?? draft.scenario ?? ""} onChange={updateDraft("promptSuffix")} />
+                  </section>
                 </div>
               )}
               {activeTab === "开场白" && (
-                <label className="stack-label">
-                  开场白
-                  <textarea value={draft.firstMessage} onChange={updateDraft("firstMessage")} />
-                </label>
-              )}
-              {activeTab === "示例对话" && (
-                <label className="stack-label">
-                  示例对话
-                  <textarea value={draft.exampleDialog} onChange={updateDraft("exampleDialog")} />
-                </label>
-              )}
-              {activeTab === "来源" && (
-                <div className="entry-stack">
-                  <article>
-                    <strong>{draft.source?.name ?? "本地创建"}</strong>
-                    <p>{draft.source?.url ?? "这张角色卡没有外部来源记录。"}</p>
-                    {draft.source?.license && <p>{draft.source.license}</p>}
-                  </article>
+                <div className="entry-stack character-tab-panel">
+                  <div className="character-panel-head">
+                    <strong>开场白</strong>
+                    <div className="button-row description-mode-toggle">
+                      {openingModes.map((mode) => (
+                        <button
+                          key={mode}
+                          className={openingMode === mode ? "primary-button" : "ghost-button"}
+                          type="button"
+                          onClick={() => setOpeningMode(mode)}
+                        >
+                          {mode}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                  {openingMode === "编辑" ? (
+                    <textarea className="tall-textarea spacious-textarea" value={draft.firstMessage} onChange={updateDraft("firstMessage")} />
+                  ) : (
+                    <div className="character-rich-preview scroll-preview opening-preview">
+                      <RichText content={draft.firstMessage} className="rich-copy" />
+                    </div>
+                  )}
                 </div>
               )}
-              {activeTab === "导出" && <div className="upload-zone">可以从这里导出当前角色卡 JSON。</div>}
+            </div>
+          </section>
+        </div>
+      )}
+
+      {draft && avatarLightboxOpen && (
+        <div className="modal-backdrop image-lightbox-backdrop" role="dialog" aria-modal="true" onClick={() => setAvatarLightboxOpen(false)}>
+          <section className="image-lightbox" onClick={(event) => event.stopPropagation()}>
+            <button className="icon-button image-lightbox-close" type="button" onClick={() => setAvatarLightboxOpen(false)} title="关闭">
+              <X size={17} />
+            </button>
+            <div className="image-lightbox-frame">
+              {draft.avatarUrl ? (
+                <img src={draft.avatarUrl} alt={draft.name} />
+              ) : (
+                <Avatar name={draft.name} color={draft.avatarColor} imageUrl={draft.avatarUrl} />
+              )}
             </div>
           </section>
         </div>
@@ -409,6 +596,10 @@ export function CharactersPage({ characters, assets, onCharacterUpdate, onRefres
         title="选择角色头像"
         emptyText="还没有可用头像，先在聊天页上传一张图片。"
         onClose={() => setShowAssetPicker(false)}
+        onUpload={() => {
+          setShowAssetPicker(false);
+          fileInputRef.current?.click();
+        }}
         onSelect={(asset) => {
           if (!draft) return;
           setDraft({ ...draft, avatarUrl: asset.url });

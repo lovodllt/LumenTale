@@ -7,34 +7,35 @@ import sharp from "sharp";
 import cors from "cors";
 import express from "express";
 import multer from "multer";
-import { JsonStore, now } from "./store.js";
+import { JsonStore, now, resolveDefaultUserDataDir } from "./store.js";
 import {
   normalizeCharacter,
   normalizeWorldbook,
-  parsePngCharacterCard,
   normalizeTags,
   suggestCharacterTags
 } from "./importers.js";
 import {
-  fetchExploreImageAsset,
-  fetchExploreItemDetail,
+  buildExploreCardName,
+  condenseRenderableDescription,
+  extractBackgroundSummary,
   fetchExploreImportPayload,
-  hasExploreSources,
-  importedSourceUrls,
+  hasCjkText,
   isExplicitWorldbookPayload,
-  normalizeExploreBaseUrl,
-  searchExploreItems
+  normalizeExploreBaseUrl
 } from "./explore.js";
+import { builtinExploreLocalized } from "./explore-localized.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, "..");
-const dataDir = path.resolve(rootDir, process.env.LUMENTALE_DATA_DIR ?? "data");
+const configuredDataDir = String(process.env.LUMENTALE_DATA_DIR ?? "").trim();
+const dataDir = configuredDataDir ? path.resolve(rootDir, configuredDataDir) : resolveDefaultUserDataDir("LumenTale");
+const legacyDataDir = path.resolve(rootDir, "data");
 const exploreBaseUrl = normalizeExploreBaseUrl(process.env.LUMENTALE_EXPLORE_BASE_URL ?? "");
 const port = Number(process.env.PORT ?? 8787);
 
 const app = express();
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 8 * 1024 * 1024 } });
-const store = new JsonStore(dataDir);
+const store = new JsonStore(dataDir, { legacyDataDir: configuredDataDir ? null : legacyDataDir });
 
 app.use(cors({ origin: true }));
 app.use(express.json({ limit: "4mb" }));
@@ -47,17 +48,33 @@ const publicProvider = (provider) => ({
 });
 
 const uploadDir = path.join(dataDir, "uploads");
+const exploreCacheDir = path.join(rootDir, "fixtures", "explore-cache");
+const exploreThumbDir = path.join(exploreCacheDir, "thumbs");
+const exploreFullDir = path.join(exploreCacheDir, "full");
+const exploreManifestPath = path.join(exploreCacheDir, "manifest.json");
 
 const getActivePreset = (data) => data.presets.find((preset) => preset.active) ?? data.presets[0];
 const exploreImageCache = new Map();
-const exploreDetailTranslationCache = new Map();
-const sanitizeCharacterTags = (tags = []) => normalizeTags(tags).slice(0, 6);
+let exploreLocalManifest = {};
+const localExploreSourceLabels = {
+  "github-st-presets": "ST Presets 角色卡",
+  "github-st-worldbooks": "ST Presets 世界书",
+  "github-teknium": "Teknium 角色卡"
+};
+const localExploreSourceTypes = {
+  "github-st-presets": "character",
+  "github-st-worldbooks": "worldbook",
+  "github-teknium": "character"
+};
+const sanitizeCharacterTags = (tags = []) => normalizeTags(tags);
 const clamp = (value, min, max, fallback) => {
   const numeric = Number(value);
   if (Number.isNaN(numeric)) return fallback;
   return Math.min(max, Math.max(min, numeric));
 };
 const normalizeExploreImageVariant = (value) => (value === "full" ? "full" : "thumb");
+const exploreImageDiskPath = (cacheKey, variant) =>
+  path.join(variant === "full" ? exploreFullDir : exploreThumbDir, `${Buffer.from(cacheKey, "utf8").toString("base64url")}.webp`);
 const renderExploreImage = async (buffer, variant) => {
   const pipeline = sharp(buffer, { animated: false }).rotate();
   if (variant === "thumb") {
@@ -74,8 +91,20 @@ const sendExploreImage = async ({ response, cacheKey, buffer, variant }) => {
     return;
   }
 
+  const diskPath = exploreImageDiskPath(cacheKey, variant);
+  try {
+    const diskBuffer = await fs.readFile(diskPath);
+    exploreImageCache.set(cacheKey, diskBuffer);
+    response.setHeader("cache-control", "public, max-age=1800");
+    response.setHeader("content-type", "image/webp");
+    response.send(diskBuffer);
+    return;
+  } catch {}
+
   const rendered = await renderExploreImage(buffer, variant);
   exploreImageCache.set(cacheKey, rendered);
+  await fs.mkdir(path.dirname(diskPath), { recursive: true });
+  await fs.writeFile(diskPath, rendered);
   response.setHeader("cache-control", "public, max-age=1800");
   response.setHeader("content-type", "image/webp");
   response.send(rendered);
@@ -97,6 +126,8 @@ const normalizePresetLinks = (data, presets = data.presets) =>
     };
   });
 
+const normalizePresetResponse = (data, presets = data.presets) => normalizePresetSet(data, presets);
+
 const normalizePresetSet = (data, incomingPresets = data.presets) => {
   const linked = normalizePresetLinks(data, incomingPresets)
     .filter((preset) =>
@@ -114,6 +145,8 @@ const normalizePresetSet = (data, incomingPresets = data.presets) => {
     temperature: clamp(preset.temperature, 0, 1, 0.7),
     topP: clamp(preset.topP, 0, 1, 0.9),
     maxTokens: clamp(preset.maxTokens, 64, 8192, 1024),
+    frequencyPenalty: clamp(preset.frequencyPenalty, -2, 2, 0),
+    presencePenalty: clamp(preset.presencePenalty, -2, 2, 0),
     active: index === linked.findIndex((item) => item.active)
   }));
 };
@@ -130,12 +163,37 @@ const resolveConversationPreset = (data, conversation) => {
     providerId: String(conversation?.providerId ?? basePreset.providerId ?? ""),
     temperature: clamp(conversation?.temperature, 0, 1, basePreset.temperature),
     topP: clamp(conversation?.topP, 0, 1, basePreset.topP),
-    maxTokens: clamp(conversation?.maxTokens, 64, 8192, basePreset.maxTokens),
+    maxTokens: clamp(conversation?.maxTokens, 64, 8192, basePreset.maxTokens ?? 1024),
+    frequencyPenalty: clamp(conversation?.frequencyPenalty, -2, 2, basePreset.frequencyPenalty ?? 0),
+    presencePenalty: clamp(conversation?.presencePenalty, -2, 2, basePreset.presencePenalty ?? 0),
     model: String(conversation?.model ?? basePreset.model ?? "").trim()
   };
 };
 
 const estimateTokens = (text) => Math.ceil(text.length / 4);
+const memoryTypeOptions = new Set([
+  "user_profile",
+  "relationship",
+  "goal",
+  "world_state",
+  "preference",
+  "constraint"
+]);
+const summaryStyleOptions = new Set(["balanced"]);
+const memoryModeOptions = new Set(["auto"]);
+const defaultContextSettings = {
+  enableSummary: true,
+  enableMemory: true,
+  summaryStyle: "balanced",
+  memoryMode: "auto",
+  maxMemoryItems: 6
+};
+const buildDefaultSummary = () => ({
+  short: "",
+  long: "",
+  updatedAt: "",
+  sourceUpToMessageId: ""
+});
 const assetMessagePattern = /!\[asset:(.*?)\]\((.*?)\)/g;
 const cjkPattern = /[\u3400-\u9fff]/;
 const sanitizeMessageForPrompt = (content) =>
@@ -209,110 +267,356 @@ const parseJsonObject = (value) => {
         return null;
       }
     }
+    const objectMatch = String(value).match(/\{[\s\S]*\}/);
+    if (objectMatch) {
+      try {
+        return JSON.parse(objectMatch[0]);
+      } catch {}
+    }
     return null;
   }
 };
 
-const translateJsonFields = async ({
-  data,
-  cacheKey = "",
-  fields,
-  prompt,
-  maxTokens = 900
-}) => {
-  const normalized = Object.fromEntries(
-    Object.entries(fields ?? {}).map(([key, value]) => [key, String(value ?? "").trim()])
-  );
-  const pendingKeys = Object.keys(normalized).filter((key) => normalized[key] && !cjkPattern.test(normalized[key]));
-  if (pendingKeys.length === 0) {
-    return normalized;
-  }
+const clampProbability = (value, fallback = 0.5) => clamp(value, 0, 1, fallback);
 
-  if (cacheKey && exploreDetailTranslationCache.has(cacheKey)) {
-    return { ...normalized, ...exploreDetailTranslationCache.get(cacheKey) };
-  }
+const normalizeContextSettings = (value = {}) => ({
+  enableSummary: value?.enableSummary !== false,
+  enableMemory: value?.enableMemory !== false,
+  summaryStyle: summaryStyleOptions.has(String(value?.summaryStyle ?? "").trim()) ? String(value.summaryStyle).trim() : "balanced",
+  memoryMode: memoryModeOptions.has(String(value?.memoryMode ?? "").trim()) ? String(value.memoryMode).trim() : "auto",
+  maxMemoryItems: clamp(value?.maxMemoryItems, 1, 12, defaultContextSettings.maxMemoryItems),
+  targetInputBudget: value?.targetInputBudget === undefined
+    ? undefined
+    : clamp(value.targetInputBudget, 512, 12000, undefined)
+});
 
-  const preset = getActivePreset(data);
-  const provider = resolvePresetProvider(data, preset);
-  if (!preset || !provider?.enabled || !provider?.baseUrl || !provider?.apiKey) {
-    return normalized;
+const normalizeConversationSummary = (value = {}) => {
+  const short = String(value?.short ?? "").trim();
+  const long = String(value?.long ?? "").trim();
+  const updatedAt = String(value?.updatedAt ?? "").trim();
+  const sourceUpToMessageId = String(value?.sourceUpToMessageId ?? "").trim();
+  if (!short && !long && !updatedAt && !sourceUpToMessageId) {
+    return undefined;
   }
+  return {
+    short,
+    long,
+    updatedAt: updatedAt || now(),
+    sourceUpToMessageId
+  };
+};
 
+const normalizeConversationMemoryItem = (value = {}) => {
+  const type = memoryTypeOptions.has(String(value?.type ?? "").trim()) ? String(value.type).trim() : "preference";
+  const scope = String(value?.scope ?? "").trim() === "global" ? "global" : "conversation";
+  const content = String(value?.content ?? "").trim();
+  if (!content) return null;
+  return {
+    id: String(value?.id ?? randomUUID()),
+    scope,
+    type,
+    content,
+    confidence: clampProbability(value?.confidence, 0.72),
+    sourceMessageIds: Array.isArray(value?.sourceMessageIds)
+      ? value.sourceMessageIds.map((item) => String(item ?? "").trim()).filter(Boolean).slice(0, 10)
+      : [],
+    updatedAt: String(value?.updatedAt ?? now()),
+    lastUsedAt: String(value?.lastUsedAt ?? ""),
+    pinned: value?.pinned === true,
+    disabled: value?.disabled === true
+  };
+};
+
+const normalizeConversationState = (conversation = {}) => ({
+  ...conversation,
+  promptPrefix: String(conversation.promptPrefix ?? "").trim(),
+  promptNotes: String(conversation.promptNotes ?? "").trim(),
+  promptSuffix: String(conversation.promptSuffix ?? "").trim(),
+  summary: normalizeConversationSummary(conversation.summary),
+  memoryItems: Array.isArray(conversation.memoryItems)
+    ? conversation.memoryItems.map(normalizeConversationMemoryItem).filter(Boolean)
+    : [],
+  contextSettings: normalizeContextSettings(conversation.contextSettings)
+});
+
+const seedExploreManifest = async () => {
+  await fs.mkdir(exploreCacheDir, { recursive: true });
   try {
-    const reply = await Promise.race([
-      callOpenAICompatible({
-        provider,
-        preset: {
-          ...preset,
-          temperature: 0.2,
-          topP: 0.9,
-          maxTokens
-        },
-        messages: [
-          { role: "system", content: prompt },
-          {
-            role: "user",
-            content: JSON.stringify(
-              Object.fromEntries(pendingKeys.map((key) => [key, normalized[key]]))
-            )
-          }
-        ]
-      }),
-      new Promise((_, reject) => {
-        setTimeout(() => reject(new Error("translate-timeout")), 2500);
-      })
-    ]);
-    const translated = parseJsonObject(reply?.content);
-    if (!translated || typeof translated !== "object") {
-      return normalized;
-    }
-
-    const merged = { ...normalized };
-    for (const key of pendingKeys) {
-      const translatedValue = String(translated[key] ?? "").trim();
-      if (translatedValue) {
-        merged[key] = translatedValue;
-      }
-    }
-    if (cacheKey) {
-      exploreDetailTranslationCache.set(
-        cacheKey,
-        Object.fromEntries(pendingKeys.map((key) => [key, merged[key]]))
-      );
-    }
-    return merged;
+    await fs.access(exploreManifestPath);
   } catch {
-    return normalized;
+    throw new Error(`缺少探索缓存清单: ${exploreManifestPath}`);
   }
 };
 
-const maybeTranslateCharacterFields = async (data, character) => {
-  const translated = await translateJsonFields({
-    data,
-    cacheKey: "",
-    fields: {
-      name: character.name,
-      subtitle: character.subtitle,
-      description: character.description
-    },
-    prompt:
-      "你是角色卡本地化助手。把输入中的角色名称、副标题、简介翻译为自然中文。专有名词保留原意，可音译。只返回 JSON：{\"name\":\"\",\"subtitle\":\"\",\"description\":\"\"}。",
-    maxTokens: 600
+const loadExploreManifest = async () => {
+  await seedExploreManifest();
+  try {
+    const raw = await fs.readFile(exploreManifestPath, "utf8");
+    const parsed = JSON.parse(raw);
+    exploreLocalManifest = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+  } catch {
+    exploreLocalManifest = {};
+  }
+};
+
+const decodeManifestExploreKey = (key) => {
+  const [source = "", ...rest] = String(key ?? "").split(":");
+  return {
+    source: source.trim(),
+    id: rest.join(":").trim()
+  };
+};
+
+const getManifestImageUrl = (source, id, variant = "thumb") =>
+  `/api/explore/image/source/${encodeURIComponent(source)}/${encodeURIComponent(id)}?variant=${encodeURIComponent(variant)}`;
+
+const getLocalExploreDiskImagePath = (source, id, variant = "thumb") =>
+  exploreImageDiskPath(`source:${source}:${id}:${normalizeExploreImageVariant(variant)}`, normalizeExploreImageVariant(variant));
+
+const localExploreHasImage = async (source, id, variant = "thumb") => {
+  try {
+    await fs.access(getLocalExploreDiskImagePath(source, id, variant));
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+const normalizeLocalExploreEntry = async ([key, entry]) => {
+  const { source, id } = decodeManifestExploreKey(key);
+  if (!source || !id || !entry || typeof entry !== "object") return null;
+
+  const thumbnailReady = await localExploreHasImage(source, id, "thumb");
+  const fullReady = await localExploreHasImage(source, id, "full");
+  if (!thumbnailReady) return null;
+  const type = entry.type === "worldbook" ? "worldbook" : localExploreSourceTypes[source] ?? "character";
+  const name = String(entry.name ?? "").trim() || "未命名条目";
+  const description = String(entry.description ?? "").trim();
+  const tags = normalizeTags(entry.tags ?? []).slice(0, 8);
+  const cardSummary = String(entry.cardSummary ?? "").trim() || extractBackgroundSummary(description, 92);
+
+  return {
+    key,
+    source,
+    id,
+    sourceLabel: String(entry.sourceLabel ?? "").trim() || localExploreSourceLabels[source] || source,
+    type,
+    name,
+    author: String(entry.author ?? "").trim(),
+    description,
+    originalDescription: String(entry.originalDescription ?? "").trim(),
+    tags,
+    adult: entry.adult === true,
+    warnings: Array.isArray(entry.warnings) ? entry.warnings.map((value) => String(value).trim()).filter(Boolean) : [],
+    license: String(entry.license ?? "").trim(),
+    sourceUrl: String(entry.sourceUrl ?? "").trim(),
+    cardName: String(entry.cardName ?? "").trim() || buildExploreCardName(name),
+    cardSummary: cardSummary || (type === "worldbook" ? "世界书设定预览，点开查看完整内容。" : "角色设定预览，点开查看完整内容。"),
+    thumbnailUrl: thumbnailReady ? getManifestImageUrl(source, id, "thumb") : "",
+    imageUrl: fullReady ? getManifestImageUrl(source, id, "full") : thumbnailReady ? getManifestImageUrl(source, id, "thumb") : ""
+  };
+};
+
+const getLocalExploreEntries = async () => {
+  const normalized = await Promise.all(Object.entries(exploreLocalManifest).map(normalizeLocalExploreEntry));
+  return normalized.filter(Boolean);
+};
+
+const getLocalExploreEntry = async (source, id) => {
+  const key = getExploreTranslationKey(source, id);
+  const entry = exploreLocalManifest[key];
+  if (!entry) return null;
+  return normalizeLocalExploreEntry([key, entry]);
+};
+
+const buildLocalExploreItem = (snapshot, entry) => ({
+  id: entry.id,
+  source: entry.source,
+  sourceLabel: entry.sourceLabel,
+  type: entry.type,
+  name: entry.name,
+  cardName: entry.cardName,
+  author: entry.author,
+  description: entry.description,
+  cardSummary: entry.cardSummary,
+  originalDescription: entry.originalDescription,
+  tags: entry.tags,
+  thumbnailUrl: entry.thumbnailUrl,
+  imageUrl: entry.imageUrl,
+  adult: entry.adult,
+  warnings: entry.warnings,
+  license: entry.license,
+  sourceUrl: entry.sourceUrl,
+  imported: false
+});
+
+const searchLocalExploreEntries = async (snapshot, { query = "", source = "all", page = 1, perPage = 24, selectedTags = [] }) => {
+  const entries = await getLocalExploreEntries();
+  const normalizedQuery = String(query ?? "").trim().toLowerCase();
+  const requiredTags = normalizeTags(selectedTags).map((tag) => tag.toLowerCase());
+  const filtered = entries.filter((entry) => {
+    if (source !== "all" && entry.source !== source) return false;
+    if (requiredTags.length > 0) {
+      const haystackTags = entry.tags.map((tag) => tag.toLowerCase());
+      if (!requiredTags.every((tag) => haystackTags.includes(tag))) {
+        return false;
+      }
+    }
+    if (!normalizedQuery) return true;
+
+    const haystack = [
+      entry.name,
+      entry.author,
+      entry.description,
+      entry.originalDescription,
+      entry.sourceLabel,
+      entry.sourceUrl,
+      ...entry.tags
+    ]
+      .join("\n")
+      .toLowerCase();
+    return haystack.includes(normalizedQuery);
   });
+
+  filtered.sort((left, right) => left.name.localeCompare(right.name, "zh-Hans-CN"));
+  const total = filtered.length;
+  const safePerPage = Math.max(1, Number(perPage) || 24);
+  const pages = Math.max(1, Math.ceil(total / safePerPage));
+  const currentPage = Math.min(Math.max(1, Number(page) || 1), pages);
+  const start = (currentPage - 1) * safePerPage;
+  const items = filtered.slice(start, start + safePerPage).map((entry) => buildLocalExploreItem(snapshot, entry));
+  const availableTags = [...new Set(filtered.flatMap((entry) => entry.tags))].sort((a, b) => a.localeCompare(b, "zh-Hans-CN"));
+  const availableSources = [...new Set(entries.map((entry) => entry.source))]
+    .map((id) => ({
+      id,
+      label: entries.find((entry) => entry.source === id)?.sourceLabel ?? id
+    }))
+    .sort((left, right) => left.label.localeCompare(right.label, "zh-Hans-CN"));
+
+  return {
+    configured: entries.length > 0,
+    sourceConfigured: entries.length > 0,
+    items,
+    availableTags,
+    availableSources,
+    total,
+    page: currentPage,
+    perPage: safePerPage,
+    pages
+  };
+};
+
+const getLocalExploreDetail = async (snapshot, source, id) => {
+  const entry = await getLocalExploreEntry(source, id);
+  if (!entry) {
+    throw new Error("这个探索条目还没有本地缓存。");
+  }
+
+  return {
+    item: buildLocalExploreItem(snapshot, entry),
+    detail: {
+      description: entry.description,
+      originalDescription: entry.originalDescription,
+      firstMessage: String(entry.firstMessage ?? "").trim(),
+      personality: String(entry.personality ?? "").trim(),
+      scenario: String(entry.scenario ?? "").trim()
+    }
+  };
+};
+
+const hasLocalizedChineseText = (value) => {
+  const text = String(value ?? "").trim();
+  if (!text || !cjkPattern.test(text)) return false;
+  return !/^这是(?:来自|一个可导入)/.test(text);
+};
+
+const hasUsableTranslationPayload = (payload = {}) =>
+  Object.values(payload).some((value) => hasLocalizedChineseText(value));
+
+const translateTextBlock = async (data, fields = {}, instructions = []) => {
+  const preset = getActivePreset(data);
+  const provider = resolvePresetProvider(data, preset);
+  const normalizedProvider = provider ? normalizeProvider(provider) : null;
+  if (!preset || !normalizedProvider || normalizedProvider.enabled === false) {
+    return fields;
+  }
+
+  const entries = Object.entries(fields)
+    .map(([key, value]) => [key, String(value ?? "").trim()])
+    .filter(([, value]) => value);
+  if (entries.length === 0) {
+    return fields;
+  }
+
+  const task = [
+    "请把下面内容翻译成自然中文。",
+    "必须返回 JSON 对象，键名保持不变。",
+    "保留 Markdown 结构、列表、换行、代码块和角色设定格式。",
+    "不要添加解释，不要扩写，不要总结。",
+    ...instructions,
+    "输入字段：",
+    ...entries.map(([key, value]) => `${key}:\n${value}`)
+  ].join("\n\n");
+
+  const translatedText = await callUtilityModel({
+    provider: normalizedProvider,
+    preset,
+    messages: [{ role: "user", content: task }],
+    maxTokens: 1600
+  });
+  const payload = parseJsonObject(translatedText);
+  if (!hasUsableTranslationPayload(payload)) {
+    return fields;
+  }
+
+  return Object.fromEntries(
+    entries.map(([key, original]) => [key, String(payload?.[key] ?? original).trim() || original])
+  );
+};
+
+const maybeTranslateCharacterFields = async (data, character) => {
+  const translated = await translateTextBlock(data, {
+    name: character.name,
+    subtitle: character.subtitle,
+    description: character.description,
+    personality: character.personality,
+    scenario: character.scenario,
+    promptPrefix: character.promptPrefix,
+    promptNotes: character.promptNotes,
+    promptSuffix: character.promptSuffix,
+    firstMessage: character.firstMessage
+  }, [
+    "name 保持角色名风格自然，不要加括号注释。",
+    "subtitle 如果原文是宣传语或副标题，保持简短。",
+    "firstMessage 保持对话语气。"
+  ]);
 
   return {
     ...character,
-    name: translated.name || character.name,
-    subtitle: translated.subtitle || character.subtitle,
-    description: translated.description || character.description
+    name: translated.name ?? character.name,
+    subtitle: translated.subtitle ?? character.subtitle,
+    description: translated.description ?? character.description,
+    personality: translated.personality ?? character.personality,
+    scenario: translated.scenario ?? character.scenario,
+    promptPrefix: translated.promptPrefix ?? character.promptPrefix,
+    promptNotes: translated.promptNotes ?? character.promptNotes,
+    promptSuffix: translated.promptSuffix ?? character.promptSuffix,
+    firstMessage: translated.firstMessage ?? character.firstMessage
   };
 };
 
 const buildFallbackExploreDescription = (detail) => {
+  const originalDescription = String(detail?.detail?.originalDescription ?? detail?.detail?.description ?? "").trim();
+  if (originalDescription) {
+    return originalDescription
+      .replace(/\s+/g, " ")
+      .slice(0, 320)
+      .trim();
+  }
+
   const tags = Array.isArray(detail?.item?.tags) ? detail.item.tags.filter(Boolean).slice(0, 5) : [];
-  const sourceLabel = String(detail?.item?.sourceLabel ?? detail?.item?.source ?? "探索来源").trim();
   const typeLabel = detail?.item?.type === "worldbook" ? "世界书" : "角色卡";
-  const parts = [`这是来自 ${sourceLabel} 的${typeLabel}预览。`];
+  const parts = [`这是一个可导入的${typeLabel}预览。`];
   if (tags.length > 0) {
     parts.push(`当前识别到的风格标签：${tags.join("、")}。`);
   }
@@ -328,42 +632,14 @@ const buildFallbackExploreDescription = (detail) => {
   return parts.join("");
 };
 
-const maybeTranslateExploreDetail = async (data, detail) => {
-  const descriptionSource = String(detail?.detail?.description ?? "").trim();
-  const conciseDescriptionSource =
-    descriptionSource.length > 900 ? `${descriptionSource.slice(0, 900)}...` : descriptionSource;
-  const translated = await translateJsonFields({
-    data,
-    cacheKey: `${detail?.item?.source ?? ""}:${detail?.item?.id ?? ""}`,
-    fields: {
-      name: detail?.item?.name,
-      description: conciseDescriptionSource,
-      firstMessage: detail?.detail?.firstMessage,
-      personality: detail?.detail?.personality,
-      scenario: detail?.detail?.scenario
-    },
-    prompt:
-      "你是角色卡与世界书预览的本地化助手。把输入中的名称翻译为自然中文；把简介整理成适合 UI 阅读的 3 到 6 句中文摘要；把开场白、性格、场景翻译为自然中文。保留专有名词含义。只返回 JSON：{\"name\":\"\",\"description\":\"\",\"firstMessage\":\"\",\"personality\":\"\",\"scenario\":\"\"}。",
-    maxTokens: 1200
-  });
-
-  return {
-    ...detail,
-    item: {
-      ...detail.item,
-      name: translated.name || detail.item.name
-    },
-    detail: {
-      ...detail.detail,
-      description:
-        (translated.description && cjkPattern.test(translated.description))
-          ? translated.description
-          : buildFallbackExploreDescription(detail),
-      firstMessage: translated.firstMessage || detail.detail.firstMessage,
-      personality: translated.personality || detail.detail.personality,
-      scenario: translated.scenario || detail.detail.scenario
-    }
-  };
+const hasUsableStoredExploreTranslation = (stored) => {
+  if (!stored || typeof stored !== "object") return false;
+  return (
+    hasLocalizedChineseText(stored.description) ||
+    hasLocalizedChineseText(stored.firstMessage) ||
+    hasLocalizedChineseText(stored.personality) ||
+    hasLocalizedChineseText(stored.scenario)
+  );
 };
 
 const getExploreTranslationKey = (source, id) => `${String(source ?? "").trim()}:${String(id ?? "").trim()}`;
@@ -384,40 +660,12 @@ const mergeExploreTranslation = (detail, translated = {}) => ({
 });
 
 const getStoredExploreTranslation = (data, source, id) =>
-  data.exploreTranslations?.[getExploreTranslationKey(source, id)] ?? null;
-
-const getImportedExploreLocalization = (data, item) => {
-  const sourceUrl = String(item?.sourceUrl ?? "").trim();
-  if (!sourceUrl) return null;
-
-  if (item?.type === "worldbook") {
-    const worldbook = (data.worldbooks ?? []).find((entry) => entry.source?.url === sourceUrl);
-    if (!worldbook) return null;
-    return {
-      name: worldbook.name,
-      description: worldbook.description
-    };
-  }
-
-  const character = (data.characters ?? []).find((entry) => entry.source?.url === sourceUrl);
-  if (!character) return null;
-  return {
-    name: character.name,
-    description: character.description,
-    firstMessage: character.firstMessage,
-    personality: character.personality,
-    scenario: character.scenario
-  };
-};
+  exploreLocalManifest[getExploreTranslationKey(source, id)] ?? builtinExploreLocalized[getExploreTranslationKey(source, id)] ?? null;
 
 const applyExploreLocalization = (data, detail) => {
   let localized = detail;
-  const imported = getImportedExploreLocalization(data, detail.item);
-  if (imported) {
-    localized = mergeExploreTranslation(localized, imported);
-  }
   const stored = getStoredExploreTranslation(data, detail.item.source, detail.item.id);
-  if (stored) {
+  if (hasUsableStoredExploreTranslation(stored)) {
     localized = mergeExploreTranslation(localized, stored);
   }
   return localized;
@@ -425,24 +673,41 @@ const applyExploreLocalization = (data, detail) => {
 
 const localizeExploreSearchItems = (data, items = []) =>
   items.map((item) => {
-    const imported = getImportedExploreLocalization(data, item);
     const stored = getStoredExploreTranslation(data, item.source, item.id);
-    const translated = stored ?? imported;
-    if (!translated) return item;
+    const translated = hasUsableStoredExploreTranslation(stored) ? stored : null;
+    const localizedDescription = translated?.description ? String(translated.description).trim() : item.description;
+    const cardSummary = hasCjkText(localizedDescription)
+      ? extractBackgroundSummary(localizedDescription, 92)
+      : item.type === "worldbook"
+        ? "世界书设定预览，点开查看完整内容。"
+        : "角色设定预览，点开查看完整内容。";
+    const cardName = translated?.name ? buildExploreCardName(translated.name) : buildExploreCardName(item.name);
+    if (!translated) {
+      return {
+        ...item,
+        cardName,
+        cardSummary
+      };
+    }
     return {
       ...item,
       name: translated.name ? String(translated.name).trim() : item.name,
-      description: translated.description ? String(translated.description).trim() : item.description
+      cardName,
+      description: localizedDescription,
+      cardSummary
     };
   });
 
-const buildPromptContext = (data, character, conversation) => {
+const buildPromptContext = (data, character, conversation, options = {}) => {
+  const normalizedConversation = normalizeConversationState(conversation);
+  const contextSettings = normalizedConversation.contextSettings ?? normalizeContextSettings();
+  const preset = resolveConversationPreset(data, normalizedConversation);
   const worldPack = data.worldPacks?.find((pack) => pack.id === conversation.worldPackId);
   const worldbookIds = new Set(worldPack?.worldbookIds ?? []);
   const worldbooks = data.worldbooks.filter((book) => worldbookIds.has(book.id));
-  const chatText = conversation.messages.map((message) => sanitizeMessageForPrompt(message.content)).join("\n");
+  const chatText = normalizedConversation.messages.map((message) => sanitizeMessageForPrompt(message.content)).join("\n");
   const normalizedChatText = chatText.toLocaleLowerCase();
-  const activeEntries = worldbooks.flatMap((book) =>
+  const allActiveEntries = worldbooks.flatMap((book) =>
     book.entries.filter((entry) => {
       if (!entry.enabled) return false;
       return entry.keys.some((key) => normalizedChatText.includes(String(key).toLocaleLowerCase()));
@@ -461,32 +726,134 @@ const buildPromptContext = (data, character, conversation) => {
 
   const systemPrompt = [
     modePrompt,
+    character?.promptPrefix && `前置词：${character.promptPrefix}`,
     character?.description && `角色描述：${character.description}`,
     character?.personality && `性格：${character.personality}`,
     character?.scenario && `场景：${character.scenario}`,
+    character?.promptNotes && `提示词：${character.promptNotes}`,
     worldPack?.name && `当前世界：${worldPack.name}`,
     worldPack?.openingScene && `世界开局：${worldPack.openingScene}`,
-    activeEntries.length > 0 &&
-      `相关设定：\n${activeEntries.map((entry) => `- ${entry.title}: ${entry.content}`).join("\n")}`,
+    normalizedConversation.promptPrefix && `会话前置词：${normalizedConversation.promptPrefix}`,
+    normalizedConversation.promptNotes && `会话提示词：${normalizedConversation.promptNotes}`,
+    normalizedConversation.promptSuffix && `会话后置词：${normalizedConversation.promptSuffix}`,
+    character?.promptSuffix && `后置词：${character.promptSuffix}`,
     character ? "保持角色一致，用自然的中文回复。" : "保持世界观一致，用自然的中文回复。"
   ]
     .filter(Boolean)
     .join("\n\n");
 
-  const messages = [
-    { role: "system", content: systemPrompt },
-    ...conversation.messages.slice(-16).map((message) => ({
+  const contextWindowEstimate = Math.max((preset?.maxTokens ?? 1024) * 4, 1024);
+  const reservedOutputBudget = Math.max(preset?.maxTokens ?? 1024, 64);
+  const targetInputBudget = Math.min(
+    12000,
+    contextSettings.targetInputBudget ?? Math.floor(contextWindowEstimate * 0.6)
+  );
+  let budgetUsed = estimateTokens(systemPrompt);
+
+  const usedMemoryItems = [];
+  const usedEntries = [];
+  let summaryContent = "";
+  let droppedMessageCount = 0;
+
+  const takeWithinBudget = (items, formatter, bucket, priority = "append") => {
+    const taken = [];
+    for (const item of items) {
+      const content = formatter(item);
+      if (!content) continue;
+      const contentTokens = estimateTokens(content);
+      if (budgetUsed + contentTokens > targetInputBudget) {
+        continue;
+      }
+      budgetUsed += contentTokens;
+      taken.push(item);
+      if (bucket) bucket.push(item);
+    }
+    return priority === "prepend" ? taken.reverse() : taken;
+  };
+
+  const memoryCandidates = contextSettings.enableMemory
+    ? (normalizedConversation.memoryItems ?? [])
+      .filter((item) => !item.disabled)
+      .sort((left, right) => {
+        if (left.pinned !== right.pinned) return left.pinned ? -1 : 1;
+        const leftUsed = new Date(left.lastUsedAt || left.updatedAt || 0).getTime();
+        const rightUsed = new Date(right.lastUsedAt || right.updatedAt || 0).getTime();
+        if (leftUsed !== rightUsed) return rightUsed - leftUsed;
+        return (right.confidence ?? 0) - (left.confidence ?? 0);
+      })
+      .slice(0, contextSettings.maxMemoryItems)
+    : [];
+
+  takeWithinBudget(
+    allActiveEntries,
+    (entry) => `设定条目：${entry.title}\n关键词：${entry.keys.join("、")}\n内容：${entry.content}`,
+    usedEntries
+  );
+
+  takeWithinBudget(
+    memoryCandidates,
+    (item) => `长期记忆（${item.type}）：${item.content}`,
+    usedMemoryItems
+  );
+
+  if (contextSettings.enableSummary && normalizedConversation.summary?.long) {
+    const summaryCandidate = `会话摘要：\n${normalizedConversation.summary.long}`;
+    const summaryTokens = estimateTokens(summaryCandidate);
+    if (budgetUsed + summaryTokens <= targetInputBudget) {
+      budgetUsed += summaryTokens;
+      summaryContent = normalizedConversation.summary.long;
+    }
+  }
+
+  const recentMessages = [];
+  for (let index = normalizedConversation.messages.length - 1; index >= 0; index -= 1) {
+    const message = normalizedConversation.messages[index];
+    const promptMessage = {
       role: message.role,
       content: sanitizeMessageForPrompt(message.content)
-    }))
+    };
+    const messageTokens = estimateTokens(promptMessage.content);
+    if (budgetUsed + messageTokens > targetInputBudget) {
+      droppedMessageCount = index + 1;
+      break;
+    }
+    budgetUsed += messageTokens;
+    recentMessages.unshift(promptMessage);
+  }
+
+  const sections = [];
+  if (usedEntries.length > 0) {
+    sections.push(`相关设定：\n${usedEntries.map((entry) => `- ${entry.title}: ${entry.content}`).join("\n")}`);
+  }
+  if (usedMemoryItems.length > 0) {
+    sections.push(`长期记忆：\n${usedMemoryItems.map((item) => `- [${item.type}] ${item.content}`).join("\n")}`);
+  }
+  if (summaryContent) {
+    sections.push(`会话摘要：\n${summaryContent}`);
+  }
+
+  const fullSystemPrompt = [systemPrompt, ...sections].filter(Boolean).join("\n\n");
+  const messages = [
+    { role: "system", content: fullSystemPrompt },
+    ...recentMessages
   ];
 
   return {
     worldPack,
-    systemPrompt,
-    activeEntries,
+    systemPrompt: fullSystemPrompt,
+    activeEntries: usedEntries,
+    memoryItemsUsed: usedMemoryItems,
+    summary: normalizedConversation.summary,
+    contextSettings,
     messages,
-    approxTokens: estimateTokens(messages.map((message) => message.content).join("\n"))
+    approxTokens: estimateTokens(messages.map((message) => message.content).join("\n")),
+    budget: {
+      contextWindowEstimate,
+      reservedOutputBudget,
+      targetInputBudget,
+      usedInputTokens: budgetUsed
+    },
+    droppedMessageCount
   };
 };
 
@@ -514,6 +881,166 @@ const normalizeProvider = (provider = {}) => {
   return { ...provider, baseUrl };
 };
 
+const buildExportPresetsForProvider = (data, providerId = "", providerName = "") =>
+  normalizePresetResponse(data)
+    .filter((preset) =>
+      (providerId && preset.providerId === providerId) ||
+      (providerName && preset.providerName === providerName)
+    )
+    .map((preset) => ({
+      name: preset.name,
+      providerName: preset.providerName,
+      model: preset.model,
+      temperature: preset.temperature,
+      topP: preset.topP,
+      maxTokens: preset.maxTokens,
+      frequencyPenalty: preset.frequencyPenalty,
+      presencePenalty: preset.presencePenalty,
+      active: preset.active
+    }));
+
+const exportCharacterPayload = (data, character) => ({
+  name: character.name,
+  subtitle: character.subtitle,
+  description: character.description,
+  personality: character.personality,
+  scenario: character.scenario,
+  promptPrefix: character.promptPrefix ?? "",
+  promptNotes: character.promptNotes ?? "",
+  promptSuffix: character.promptSuffix ?? "",
+  firstMessage: character.firstMessage,
+  exampleDialog: character.exampleDialog,
+  tags: character.tags ?? [],
+  prompts: {
+    system: {
+      subtitle: character.subtitle,
+      description: character.description,
+      personality: character.personality,
+      scenario: character.scenario,
+      promptPrefix: character.promptPrefix ?? "",
+      promptNotes: character.promptNotes ?? "",
+      promptSuffix: character.promptSuffix ?? ""
+    },
+    firstMessage: character.firstMessage,
+    exampleDialog: character.exampleDialog
+  },
+  presets: buildExportPresetsForProvider(data, "", "本地模型"),
+  source: character.source ?? null,
+  exportedAt: now(),
+  exportFormat: "lumentale-character-v2"
+});
+
+const exportWorldbookPayload = (worldbook) => ({
+  name: worldbook.name,
+  description: worldbook.description,
+  entries: (worldbook.entries ?? []).map((entry) => ({
+    title: entry.title,
+    keys: entry.keys ?? [],
+    content: entry.content,
+    priority: entry.priority,
+    enabled: entry.enabled !== false,
+    position: entry.position ?? "system"
+  })),
+  source: worldbook.source ?? null,
+  exportedAt: now(),
+  exportFormat: "lumentale-worldbook-v2"
+});
+
+const exportConversationPayload = (data, conversation) => {
+  const normalizedConversation = normalizeConversationState(conversation);
+  const character = data.characters.find((item) => item.id === normalizedConversation.characterId) ?? null;
+  const worldPack = data.worldPacks.find((item) => item.id === normalizedConversation.worldPackId) ?? null;
+  const preset = resolveConversationPreset(data, normalizedConversation);
+  const provider = resolvePresetProvider(data, preset);
+  return {
+    title: normalizedConversation.title,
+    character: character
+      ? {
+          id: character.id,
+          name: character.name
+        }
+      : null,
+    worldPack: worldPack
+      ? {
+          id: worldPack.id,
+          name: worldPack.name
+        }
+      : null,
+    conversationConfig: {
+      presetName: preset?.name ?? "",
+      providerName: provider?.name ?? "",
+      model: preset?.model ?? "",
+      temperature: preset?.temperature ?? 0.7,
+      topP: preset?.topP ?? 0.9,
+      maxTokens: preset?.maxTokens ?? 1024,
+      frequencyPenalty: preset?.frequencyPenalty ?? 0,
+      presencePenalty: preset?.presencePenalty ?? 0,
+      promptPrefix: normalizedConversation.promptPrefix ?? "",
+      promptNotes: normalizedConversation.promptNotes ?? "",
+      promptSuffix: normalizedConversation.promptSuffix ?? ""
+    },
+    messages: (normalizedConversation.messages ?? []).map((message) => ({
+      role: message.role,
+      content: message.content,
+      createdAt: message.createdAt,
+      usage: message.usage
+    })),
+    summary: normalizedConversation.summary,
+    memoryItems: normalizedConversation.memoryItems ?? [],
+    contextSettings: normalizedConversation.contextSettings ?? normalizeContextSettings(),
+    createdAt: normalizedConversation.createdAt,
+    updatedAt: normalizedConversation.updatedAt,
+    exportedAt: now(),
+    exportFormat: "lumentale-conversation-v2"
+  };
+};
+
+const normalizeImportedMessageRole = (role) => {
+  const normalized = String(role ?? "").trim();
+  if (normalized === "assistant" || normalized === "system") return normalized;
+  return "user";
+};
+
+const normalizeImportedUsage = (usage) => {
+  if (!usage || typeof usage !== "object") return undefined;
+  const promptTokens = Number(usage.promptTokens);
+  const completionTokens = Number(usage.completionTokens);
+  const totalTokens = Number(usage.totalTokens);
+  const normalized = {};
+  if (Number.isFinite(promptTokens)) normalized.promptTokens = promptTokens;
+  if (Number.isFinite(completionTokens)) normalized.completionTokens = completionTokens;
+  if (Number.isFinite(totalTokens)) normalized.totalTokens = totalTokens;
+  return Object.keys(normalized).length > 0 ? normalized : undefined;
+};
+
+const normalizeImportedConversationMessages = (messages = []) =>
+  (Array.isArray(messages) ? messages : []).map((message) => ({
+    id: randomUUID(),
+    role: normalizeImportedMessageRole(message?.role),
+    content: String(message?.content ?? ""),
+    usage: normalizeImportedUsage(message?.usage),
+    createdAt: String(message?.createdAt ?? now())
+  }));
+
+const normalizeImportedConversationSummary = (summary) => normalizeConversationSummary(summary);
+
+const normalizeImportedConversationMemoryItems = (items = []) =>
+  (Array.isArray(items) ? items : []).map(normalizeConversationMemoryItem).filter(Boolean);
+
+const resolveImportedConversationPreset = (data, conversationConfig = {}) => {
+  const presetName = String(conversationConfig?.presetName ?? "").trim();
+  const providerName = String(conversationConfig?.providerName ?? "").trim();
+  const model = String(conversationConfig?.model ?? "").trim();
+
+  return (
+    data.presets.find((preset) => preset.name === presetName) ??
+    data.presets.find((preset) => preset.providerName === providerName && preset.model === model) ??
+    data.presets.find((preset) => preset.providerName === providerName) ??
+    data.presets.find((preset) => preset.model === model) ??
+    getActivePreset(data)
+  );
+};
+
 const extensionByMime = {
   "image/png": ".png",
   "image/jpeg": ".jpg",
@@ -525,6 +1052,13 @@ const extensionByMime = {
 
 const looksMojibake = (value) => /(?:Ã|Â|æ|å|ç|ð|�)/.test(String(value ?? ""));
 const displayNameForUpload = (name) => (looksMojibake(name) ? "历史导入图片" : String(name || "上传图片"));
+const saveBufferToUploads = async (buffer, mimeType = "", originalName = "explore-image") => {
+  const ext = extensionByMime[mimeType] ?? (path.extname(originalName).toLowerCase() || ".png");
+  const fileName = `${randomUUID()}${ext}`;
+  await fs.mkdir(uploadDir, { recursive: true });
+  await fs.writeFile(path.join(uploadDir, fileName), buffer);
+  return `/uploads/${fileName}`;
+};
 
 const readUploadedJson = (request, label) => {
   if (!request.file) {
@@ -565,7 +1099,7 @@ const backupStoreFile = async () => {
     await fs.copyFile(path.join(dataDir, "store.json"), backupPath);
   } catch (error) {
     if (error?.code !== "ENOENT") throw error;
-    await fs.writeFile(backupPath, JSON.stringify(store.snapshot(), null, 2), "utf8");
+    await fs.writeFile(backupPath, JSON.stringify(store.exportSnapshot(), null, 2), "utf8");
   }
   return backupPath;
 };
@@ -590,6 +1124,55 @@ const parseMaybeJson = async (response) => {
   } catch {
     return null;
   }
+};
+
+const parseSsePayload = (text) => {
+  const events = [];
+  for (const rawLine of String(text ?? "").split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line.startsWith("data:")) continue;
+    const data = line.slice(5).trim();
+    if (!data || data === "[DONE]") continue;
+    try {
+      events.push(JSON.parse(data));
+    } catch {
+      return null;
+    }
+  }
+  return events.length > 0 ? events : null;
+};
+
+const parseChatCompletionResponse = async (response) => {
+  const text = await response.text();
+  if (!text.trim()) return { payload: {}, content: null, usage: undefined };
+
+  try {
+    const payload = JSON.parse(text);
+    const content =
+      payload.choices?.[0]?.message?.content ??
+      payload.choices?.[0]?.text ??
+      null;
+    return {
+      payload,
+      content,
+      usage: content ? normalizeUsage(payload, [], content) : undefined
+    };
+  } catch {}
+
+  const events = parseSsePayload(text);
+  if (!events) {
+    return { payload: null, content: null, usage: undefined };
+  }
+
+  const content = events
+    .map((event) => event.choices?.[0]?.delta?.content ?? event.choices?.[0]?.text ?? "")
+    .join("");
+  const finalPayload = [...events].reverse().find((event) => event?.usage || event?.choices?.[0]?.finish_reason) ?? events[events.length - 1];
+  return {
+    payload: finalPayload ?? events[events.length - 1] ?? {},
+    content: content || null,
+    usage: undefined
+  };
 };
 
 const buildModelListUrls = (baseUrl) => {
@@ -647,6 +1230,8 @@ const buildProviderHeaders = (provider, withJson = true) => {
   return headers;
 };
 
+const normalizeProviderRequestGroup = (provider) => String(provider?.group ?? "").trim();
+
 const explainProviderError = (provider, message) => {
   const text = String(message ?? "连接失败");
   if (!isXcodeProvider(provider)) {
@@ -700,6 +1285,7 @@ const callOpenAICompatible = async ({ provider, preset, messages }) => {
   }
 
   const headers = buildProviderHeaders(normalizedProvider);
+  const requestGroup = normalizeProviderRequestGroup(normalizedProvider);
 
   let lastError = "模型接口没有返回可用内容。";
 
@@ -713,10 +1299,14 @@ const callOpenAICompatible = async ({ provider, preset, messages }) => {
             headers,
             body: JSON.stringify({
               model,
+              ...(requestGroup ? { group: requestGroup } : {}),
               messages,
+              stream: true,
               temperature: preset.temperature,
               top_p: preset.topP,
-              max_tokens: preset.maxTokens
+              max_tokens: clamp(preset.maxTokens, 64, 8192, 1024),
+              frequency_penalty: clamp(preset.frequencyPenalty, -2, 2, 0),
+              presence_penalty: clamp(preset.presencePenalty, -2, 2, 0)
             })
           }, 9000);
         } catch {
@@ -728,7 +1318,8 @@ const callOpenAICompatible = async ({ provider, preset, messages }) => {
           break;
         }
 
-        const payload = await parseMaybeJson(response);
+        const parsed = await parseChatCompletionResponse(response);
+        const payload = parsed.payload;
         if (!response.ok) {
           const rawMessage =
             payload?.error?.message ||
@@ -747,14 +1338,11 @@ const callOpenAICompatible = async ({ provider, preset, messages }) => {
           break;
         }
 
-        const content =
-          payload.choices?.[0]?.message?.content ??
-          payload.choices?.[0]?.text ??
-          null;
+        const content = parsed.content;
         if (content) {
           return {
             content,
-            usage: normalizeUsage(payload, messages, content)
+            usage: parsed.usage ?? normalizeUsage(payload, messages, content)
           };
         }
 
@@ -820,11 +1408,186 @@ const listProviderModels = async (provider) => {
   throw new Error(`读取模型列表失败：${lastError}`);
 };
 
+const createUtilityPreset = (preset, overrides = {}) => ({
+  ...preset,
+  temperature: 0.2,
+  topP: 0.9,
+  maxTokens: overrides.maxTokens ?? Math.min(Math.max(Math.floor((preset?.maxTokens ?? 1024) * 0.75), 256), 1536),
+  frequencyPenalty: 0,
+  presencePenalty: 0
+});
+
+const callUtilityModel = async ({ provider, preset, messages, maxTokens }) => {
+  const utilityPreset = createUtilityPreset(preset, { maxTokens });
+  const reply = await callOpenAICompatible({ provider, preset: utilityPreset, messages });
+  return String(reply?.content ?? "").trim();
+};
+
+const normalizeSummaryPayload = (payload, fallbackMessageId) => {
+  const short = String(payload?.short ?? "").trim();
+  const long = String(payload?.long ?? "").trim();
+  return {
+    short,
+    long,
+    updatedAt: now(),
+    sourceUpToMessageId: String(payload?.sourceUpToMessageId ?? fallbackMessageId ?? "").trim()
+  };
+};
+
+const normalizeMemoryExtractionPayload = (payload, recentMessageIds = []) => {
+  const items = Array.isArray(payload?.items) ? payload.items : [];
+  return items
+    .map((item) => normalizeConversationMemoryItem({
+      ...item,
+      sourceMessageIds: Array.isArray(item?.sourceMessageIds) && item.sourceMessageIds.length > 0
+        ? item.sourceMessageIds
+        : recentMessageIds
+    }))
+    .filter(Boolean)
+    .slice(0, 6);
+};
+
+const mergeMemoryItems = (existing = [], incoming = []) => {
+  const next = [...existing];
+  for (const item of incoming) {
+    const duplicate = next.find((current) =>
+      current.type === item.type &&
+      current.scope === item.scope &&
+      (
+        current.content === item.content ||
+        current.content.replace(/\s+/g, " ").trim() === item.content.replace(/\s+/g, " ").trim()
+      )
+    );
+    if (duplicate) {
+      duplicate.confidence = Math.max(duplicate.confidence ?? 0, item.confidence ?? 0);
+      duplicate.updatedAt = item.updatedAt;
+      duplicate.sourceMessageIds = [...new Set([...(duplicate.sourceMessageIds ?? []), ...(item.sourceMessageIds ?? [])])].slice(0, 10);
+      continue;
+    }
+    next.push(item);
+  }
+  return next
+    .sort((left, right) => {
+      if (left.pinned !== right.pinned) return left.pinned ? -1 : 1;
+      return new Date(right.updatedAt).getTime() - new Date(left.updatedAt).getTime();
+    })
+    .slice(0, 40);
+};
+
+const shouldRefreshSummary = (conversation, promptContext) => {
+  const normalizedConversation = normalizeConversationState(conversation);
+  const settings = normalizedConversation.contextSettings ?? normalizeContextSettings();
+  if (!settings.enableSummary) return false;
+  const messageCount = normalizedConversation.messages.length;
+  if (messageCount <= 40) return false;
+  if (promptContext.budget.usedInputTokens > promptContext.budget.targetInputBudget * 0.85) {
+    return true;
+  }
+  if (!normalizedConversation.summary?.sourceUpToMessageId) {
+    return true;
+  }
+  const lastIndex = normalizedConversation.messages.findIndex(
+    (message) => message.id === normalizedConversation.summary.sourceUpToMessageId
+  );
+  const remaining = lastIndex >= 0 ? normalizedConversation.messages.length - lastIndex - 1 : normalizedConversation.messages.length;
+  return remaining >= 12;
+};
+
+const buildSummaryMessages = (conversation, character, worldPack) => {
+  const transcript = (conversation.messages ?? [])
+    .slice(-36)
+    .map((message) => `${message.role.toUpperCase()}: ${sanitizeMessageForPrompt(message.content)}`)
+    .join("\n");
+  const task = [
+    "请把下面的角色扮演/世界聊天压缩成结构化摘要。",
+    "必须返回 JSON，对象字段为 short、long、sourceUpToMessageId。",
+    "short：1-2 句短摘要。",
+    "long：使用以下固定结构：当前剧情进展、已确认人物关系、已确认事实/设定、用户偏好/限制、未完成目标/悬念。",
+    "sourceUpToMessageId：直接原样返回我提供的 lastMessageId。",
+    character?.name && `角色：${character.name}`,
+    worldPack?.name && `世界：${worldPack.name}`,
+    `lastMessageId: ${(conversation.messages ?? [])[Math.max((conversation.messages ?? []).length - 1, 0)]?.id ?? ""}`,
+    "聊天记录：",
+    transcript
+  ].filter(Boolean).join("\n\n");
+  return [{ role: "user", content: task }];
+};
+
+const buildMemoryExtractionMessages = (conversation, character, worldPack) => {
+  const transcriptMessages = (conversation.messages ?? []).slice(-10);
+  const transcript = transcriptMessages
+    .map((message) => `${message.role.toUpperCase()}[${message.id}]: ${sanitizeMessageForPrompt(message.content)}`)
+    .join("\n");
+  const task = [
+    "请从下面聊天中提取适合长期保留的稳定记忆。",
+    "必须返回 JSON，对象字段为 items，items 为数组。",
+    "每个 item 字段：scope、type、content、confidence、sourceMessageIds。",
+    "scope 只允许 conversation 或 global。",
+    "type 只允许 user_profile、relationship、goal、world_state、preference、constraint。",
+    "只保留稳定且长期有用的信息，不要提取短期寒暄。",
+    "没有合适记忆时返回 {\"items\":[]}。",
+    character?.name && `角色：${character.name}`,
+    worldPack?.name && `世界：${worldPack.name}`,
+    "最近聊天：",
+    transcript
+  ].filter(Boolean).join("\n\n");
+  return {
+    messages: [{ role: "user", content: task }],
+    recentMessageIds: transcriptMessages.map((message) => message.id)
+  };
+};
+
+const refreshConversationContextState = async ({ data, conversation, character, provider, preset, promptContext }) => {
+  const worldPack = data.worldPacks?.find((item) => item.id === conversation.worldPackId);
+  const normalizedConversation = normalizeConversationState(conversation);
+
+  if (provider && preset && shouldRefreshSummary(normalizedConversation, promptContext)) {
+    try {
+      const summaryText = await callUtilityModel({
+        provider,
+        preset,
+        messages: buildSummaryMessages(normalizedConversation, character, worldPack),
+        maxTokens: 900
+      });
+      const summaryPayload = parseJsonObject(summaryText);
+      const nextSummary = normalizeSummaryPayload(
+        summaryPayload,
+        normalizedConversation.messages[normalizedConversation.messages.length - 1]?.id ?? ""
+      );
+      if (nextSummary.long) {
+        normalizedConversation.summary = nextSummary;
+      }
+    } catch (error) {
+      console.warn("Summary refresh skipped:", error?.message ?? error);
+    }
+  }
+
+  if (provider && preset && normalizedConversation.contextSettings.enableMemory) {
+    try {
+      const memoryTask = buildMemoryExtractionMessages(normalizedConversation, character, worldPack);
+      const memoryText = await callUtilityModel({
+        provider,
+        preset,
+        messages: memoryTask.messages,
+        maxTokens: 700
+      });
+      const memoryPayload = parseJsonObject(memoryText);
+      const extractedItems = normalizeMemoryExtractionPayload(memoryPayload, memoryTask.recentMessageIds);
+      normalizedConversation.memoryItems = mergeMemoryItems(normalizedConversation.memoryItems ?? [], extractedItems);
+    } catch (error) {
+      console.warn("Memory extraction skipped:", error?.message ?? error);
+    }
+  }
+
+  return normalizedConversation;
+};
+
 const generateAssistantReply = async ({ data, conversation, character }) => {
   const preset = resolveConversationPreset(data, conversation);
   const linkedProvider = resolvePresetProvider(data, preset);
   const provider = linkedProvider ? normalizeProvider(linkedProvider) : null;
-  const prompt = buildPromptContext(data, character, conversation);
+  let normalizedConversation = normalizeConversationState(conversation);
+  let prompt = buildPromptContext(data, character, normalizedConversation);
   const worldPack = data.worldPacks?.find((item) => item.id === conversation.worldPackId);
 
   if (!preset) {
@@ -853,22 +1616,38 @@ const generateAssistantReply = async ({ data, conversation, character }) => {
   }
 
   try {
+    normalizedConversation = await refreshConversationContextState({
+      data,
+      conversation: normalizedConversation,
+      character,
+      provider,
+      preset,
+      promptContext: prompt
+    });
+    prompt = buildPromptContext(data, character, normalizedConversation);
     const reply = await callOpenAICompatible({ provider, preset, messages: prompt.messages });
     if (reply) {
-      return reply;
+      return {
+        ...reply,
+        conversation: normalizedConversation,
+        prompt
+      };
     }
   } catch (error) {
-    const lastUserMessage = conversation.messages.filter((message) => message.role === "user").at(-1);
     console.error("Model call failed:", error);
     return {
-      content: `我这边暂时没有连上模型服务，不过已经记住你刚才说的“${lastUserMessage?.content ?? "继续"}”。你可以稍后重试，或者去“预设”页检查渠道与模型连通性。`,
-      usage: undefined
+      content: `模型服务暂时不可用：${error?.message ?? "连接失败"}。这次消息没有成功发送到模型，请稍后重试，或去“预设”页检查渠道、模型和连通性。`,
+      usage: undefined,
+      conversation: normalizedConversation,
+      prompt
     };
   }
 
   return {
-    content: `${character?.name ?? worldPack?.name ?? "当前会话"}轻声回应：“我听到了。等你接好 API 后，我就可以认真接住这段对话了。”`,
-    usage: undefined
+    content: "模型服务没有返回有效内容。这次消息没有成功发送到模型，请稍后重试，或去“预设”页检查渠道与模型配置。",
+    usage: undefined,
+    conversation: normalizedConversation,
+    prompt
   };
 };
 
@@ -880,12 +1659,13 @@ app.get("/api/bootstrap", (_request, response) => {
   const data = store.snapshot();
   response.json({
     ...data,
-    providers: data.providers.map(publicProvider)
+    providers: data.providers.map(publicProvider),
+    presets: normalizePresetResponse(data)
   });
 });
 
 app.get("/api/export", (_request, response) => {
-  const data = store.snapshot();
+  const data = store.exportSnapshot();
   response.setHeader("content-disposition", "attachment; filename=\"lumentale-backup.json\"");
   response.json({
     ...data,
@@ -903,7 +1683,9 @@ app.get("/api/system/status", (_request, response) => {
     appName: "LumenTale",
     time: now(),
     mode: "local-dev",
+    dataRoot: dataDir,
     dataPath: path.join(dataDir, "store.json"),
+    providerSecretsPath: store.secretsPath,
     uploadsPath: uploadDir,
     activePreset: activePreset
       ? {
@@ -936,6 +1718,9 @@ app.post("/api/characters", async (request, response) => {
       description: request.body.description ?? "",
       personality: request.body.personality ?? "",
       scenario: request.body.scenario ?? "",
+      promptPrefix: request.body.promptPrefix ?? "",
+      promptNotes: request.body.promptNotes ?? "",
+      promptSuffix: request.body.promptSuffix ?? "",
       firstMessage: request.body.firstMessage ?? "",
       exampleDialog: request.body.exampleDialog ?? "",
       tags: sanitizeCharacterTags(request.body.tags ?? []),
@@ -971,7 +1756,7 @@ app.post("/api/characters/:id/auto-tags", async (request, response) => {
   const updated = await store.update((data) => {
     const character = data.characters.find((item) => item.id === request.params.id);
     if (!character) return null;
-    character.tags = suggestCharacterTags(character);
+    character.tags = suggestCharacterTags(character).slice(0, 6);
     character.updatedAt = now();
     return character;
   });
@@ -1003,7 +1788,8 @@ app.post("/api/characters/:id/translate", async (request, response) => {
 });
 
 app.get("/api/characters/:id/export", (request, response) => {
-  const character = store.snapshot().characters.find((item) => item.id === request.params.id);
+  const data = store.snapshot();
+  const character = data.characters.find((item) => item.id === request.params.id);
   if (!character) {
     response.status(404).json({ error: "Character not found." });
     return;
@@ -1012,7 +1798,7 @@ app.get("/api/characters/:id/export", (request, response) => {
     "content-disposition",
     `attachment; filename="${encodeURIComponent(character.name)}.character.json"`
   );
-  response.json(character);
+  response.json(exportCharacterPayload(data, character));
 });
 
 app.delete("/api/characters/:id", async (request, response) => {
@@ -1219,7 +2005,7 @@ app.get("/api/worldbooks/:id/export", (request, response) => {
     "content-disposition",
     `attachment; filename="${encodeURIComponent(worldbook.name)}.worldbook.json"`
   );
-  response.json(worldbook);
+  response.json(exportWorldbookPayload(worldbook));
 });
 
 app.delete("/api/worldbooks/:id", async (request, response) => {
@@ -1245,6 +2031,80 @@ app.get("/api/conversations", (_request, response) => {
   response.json(store.snapshot().conversations);
 });
 
+app.post("/api/import/conversation", upload.single("file"), async (request, response) => {
+  try {
+    const payload = readUploadedJson(request, "conversation");
+    if (!Array.isArray(payload.messages)) {
+      throw new Error("聊天文件缺少 messages 列表。");
+    }
+
+    const created = await store.update((data) => {
+      const importedCharacterName = String(payload.character?.name ?? "").trim();
+      const importedWorldPackName = String(payload.worldPack?.name ?? "").trim();
+      const importedPreset = resolveImportedConversationPreset(data, payload.conversationConfig);
+      const matchedCharacter = importedCharacterName
+        ? data.characters.find((item) => item.name === importedCharacterName) ?? null
+        : null;
+      const matchedWorldPack = matchedCharacter
+        ? null
+        : importedWorldPackName
+          ? data.worldPacks?.find((item) => item.name === importedWorldPackName) ?? null
+          : null;
+      const messages = normalizeImportedConversationMessages(payload.messages);
+
+      const conversation = {
+        id: randomUUID(),
+        title: String(payload.title ?? "").trim() || importedCharacterName || importedWorldPackName || "导入聊天",
+        characterId: matchedCharacter?.id ?? "",
+        worldPackId: matchedWorldPack?.id ?? "",
+        customAvatarUrl: "",
+        userAvatarUrl: "",
+        showUserAvatar: false,
+        backgroundUrl: "",
+        presetId: importedPreset?.id ?? "",
+        providerId: importedPreset?.providerId ?? "",
+        model: String(payload.conversationConfig?.model ?? importedPreset?.model ?? "").trim(),
+        temperature: clamp(payload.conversationConfig?.temperature, 0, 1, importedPreset?.temperature ?? 0.7),
+        topP: clamp(payload.conversationConfig?.topP, 0, 1, importedPreset?.topP ?? 0.9),
+        maxTokens: clamp(payload.conversationConfig?.maxTokens, 64, 8192, importedPreset?.maxTokens ?? 1024),
+        frequencyPenalty: clamp(payload.conversationConfig?.frequencyPenalty, -2, 2, importedPreset?.frequencyPenalty ?? 0),
+        presencePenalty: clamp(payload.conversationConfig?.presencePenalty, -2, 2, importedPreset?.presencePenalty ?? 0),
+        promptPrefix: String(payload.conversationConfig?.promptPrefix ?? "").trim(),
+        promptNotes: String(payload.conversationConfig?.promptNotes ?? "").trim(),
+        promptSuffix: String(payload.conversationConfig?.promptSuffix ?? "").trim(),
+        messages,
+        summary: normalizeImportedConversationSummary(payload.summary),
+        memoryItems: normalizeImportedConversationMemoryItems(payload.memoryItems),
+        contextSettings: normalizeContextSettings(payload.contextSettings),
+        createdAt: String(payload.createdAt ?? now()),
+        updatedAt: String(payload.updatedAt ?? now())
+      };
+
+      const normalizedConversation = normalizeConversationState(conversation);
+      data.conversations.unshift(normalizedConversation);
+      return normalizedConversation;
+    });
+
+    response.status(201).json(created);
+  } catch (error) {
+    response.status(400).json({ error: error.message ?? "聊天导入失败。" });
+  }
+});
+
+app.get("/api/conversations/:id/export", (request, response) => {
+  const data = store.snapshot();
+  const conversation = data.conversations.find((item) => item.id === request.params.id);
+  if (!conversation) {
+    response.status(404).json({ error: "Conversation not found." });
+    return;
+  }
+  response.setHeader(
+    "content-disposition",
+    `attachment; filename="${encodeURIComponent(conversation.title || "conversation")}.conversation.json"`
+  );
+  response.json(exportConversationPayload(data, conversation));
+});
+
 app.get("/api/conversations/:id/prompt", (request, response) => {
   const data = store.snapshot();
   const conversation = data.conversations.find((item) => item.id === request.params.id);
@@ -1258,9 +2118,38 @@ app.get("/api/conversations/:id/prompt", (request, response) => {
     character,
     worldPack: prompt.worldPack,
     activeEntries: prompt.activeEntries,
+    memoryItemsUsed: prompt.memoryItemsUsed,
+    summary: prompt.summary,
+    contextSettings: prompt.contextSettings,
     messages: prompt.messages,
     approxTokens: prompt.approxTokens,
+    budget: prompt.budget,
+    droppedMessageCount: prompt.droppedMessageCount,
     preset: resolveConversationPreset(data, conversation)
+  });
+});
+
+app.get("/api/conversations/:id/context", (request, response) => {
+  const data = store.snapshot();
+  const conversation = data.conversations.find((item) => item.id === request.params.id);
+  if (!conversation) {
+    response.status(404).json({ error: "Conversation not found." });
+    return;
+  }
+  const character = data.characters.find((item) => item.id === conversation.characterId);
+  const prompt = buildPromptContext(data, character, conversation);
+  response.json({
+    conversation: normalizeConversationState(conversation),
+    character,
+    worldPack: prompt.worldPack,
+    activeEntries: prompt.activeEntries,
+    memoryItemsUsed: prompt.memoryItemsUsed,
+    summary: prompt.summary,
+    contextSettings: prompt.contextSettings,
+    messages: prompt.messages,
+    approxTokens: prompt.approxTokens,
+    budget: prompt.budget,
+    droppedMessageCount: prompt.droppedMessageCount
   });
 });
 
@@ -1293,9 +2182,9 @@ app.post("/api/conversations", async (request, response) => {
   const starterMessage = character?.firstMessage || worldPack?.openingScene || "";
 
   const created = await store.update((mutable) => {
-    const conversation = {
-      id: randomUUID(),
-      title: request.body.title || (character ? `与${character.name}的新聊天` : worldPack?.name ?? "新世界会话"),
+      const conversation = {
+        id: randomUUID(),
+        title: request.body.title || (character ? `与${character.name}的新聊天` : worldPack?.name ?? "新世界会话"),
       characterId,
       worldPackId,
       customAvatarUrl: request.body.customAvatarUrl ?? "",
@@ -1308,6 +2197,14 @@ app.post("/api/conversations", async (request, response) => {
       temperature: request.body.temperature ?? selectedPreset?.temperature ?? 0.7,
       topP: request.body.topP ?? selectedPreset?.topP ?? 0.9,
       maxTokens: request.body.maxTokens ?? selectedPreset?.maxTokens ?? 1024,
+      frequencyPenalty: request.body.frequencyPenalty ?? selectedPreset?.frequencyPenalty ?? 0,
+      presencePenalty: request.body.presencePenalty ?? selectedPreset?.presencePenalty ?? 0,
+      promptPrefix: request.body.promptPrefix ?? "",
+      promptNotes: request.body.promptNotes ?? "",
+      promptSuffix: request.body.promptSuffix ?? "",
+      summary: undefined,
+      memoryItems: [],
+      contextSettings: normalizeContextSettings(request.body.contextSettings),
       messages: starterMessage
         ? [
             {
@@ -1321,9 +2218,10 @@ app.post("/api/conversations", async (request, response) => {
       createdAt: now(),
       updatedAt: now()
     };
-    mutable.conversations.unshift(conversation);
-    return conversation;
-  });
+      const normalizedConversation = normalizeConversationState(conversation);
+      mutable.conversations.unshift(normalizedConversation);
+      return normalizedConversation;
+    });
   response.status(201).json(created);
 });
 
@@ -1331,38 +2229,64 @@ app.patch("/api/conversations/:id", async (request, response) => {
   const updated = await store.update((data) => {
     const conversation = data.conversations.find((item) => item.id === request.params.id);
     if (!conversation) return null;
-    conversation.title = request.body.title?.trim() || conversation.title;
+    const normalizedConversation = normalizeConversationState(conversation);
+    normalizedConversation.title = request.body.title?.trim() || normalizedConversation.title;
     if (request.body.presetId !== undefined) {
-      conversation.presetId = String(request.body.presetId ?? "");
+      normalizedConversation.presetId = String(request.body.presetId ?? "");
     }
     if (request.body.providerId !== undefined) {
-      conversation.providerId = String(request.body.providerId ?? "");
+      normalizedConversation.providerId = String(request.body.providerId ?? "");
     }
     if (request.body.model !== undefined) {
-      conversation.model = String(request.body.model ?? "").trim();
+      normalizedConversation.model = String(request.body.model ?? "").trim();
     }
     if (request.body.customAvatarUrl !== undefined) {
-      conversation.customAvatarUrl = String(request.body.customAvatarUrl ?? "");
+      normalizedConversation.customAvatarUrl = String(request.body.customAvatarUrl ?? "");
     }
     if (request.body.userAvatarUrl !== undefined) {
-      conversation.userAvatarUrl = String(request.body.userAvatarUrl ?? "");
+      normalizedConversation.userAvatarUrl = String(request.body.userAvatarUrl ?? "");
     }
     if (request.body.showUserAvatar !== undefined) {
-      conversation.showUserAvatar = Boolean(request.body.showUserAvatar);
+      normalizedConversation.showUserAvatar = Boolean(request.body.showUserAvatar);
     }
     if (request.body.backgroundUrl !== undefined) {
-      conversation.backgroundUrl = String(request.body.backgroundUrl ?? "");
+      normalizedConversation.backgroundUrl = String(request.body.backgroundUrl ?? "");
     }
     if (request.body.temperature !== undefined) {
-      conversation.temperature = clamp(request.body.temperature, 0, 1, conversation.temperature ?? 0.7);
+      normalizedConversation.temperature = clamp(request.body.temperature, 0, 1, normalizedConversation.temperature ?? 0.7);
     }
     if (request.body.topP !== undefined) {
-      conversation.topP = clamp(request.body.topP, 0, 1, conversation.topP ?? 0.9);
+      normalizedConversation.topP = clamp(request.body.topP, 0, 1, normalizedConversation.topP ?? 0.9);
     }
     if (request.body.maxTokens !== undefined) {
-      conversation.maxTokens = clamp(request.body.maxTokens, 64, 8192, conversation.maxTokens ?? 1024);
+      normalizedConversation.maxTokens = clamp(request.body.maxTokens, 64, 8192, normalizedConversation.maxTokens ?? 1024);
     }
-    conversation.updatedAt = now();
+    if (request.body.promptPrefix !== undefined) {
+      normalizedConversation.promptPrefix = String(request.body.promptPrefix ?? "").trim();
+    }
+    if (request.body.promptNotes !== undefined) {
+      normalizedConversation.promptNotes = String(request.body.promptNotes ?? "").trim();
+    }
+    if (request.body.promptSuffix !== undefined) {
+      normalizedConversation.promptSuffix = String(request.body.promptSuffix ?? "").trim();
+    }
+    if (request.body.frequencyPenalty !== undefined) {
+      normalizedConversation.frequencyPenalty = clamp(request.body.frequencyPenalty, -2, 2, normalizedConversation.frequencyPenalty ?? 0);
+    }
+    if (request.body.presencePenalty !== undefined) {
+      normalizedConversation.presencePenalty = clamp(request.body.presencePenalty, -2, 2, normalizedConversation.presencePenalty ?? 0);
+    }
+    if (request.body.contextSettings !== undefined) {
+      normalizedConversation.contextSettings = normalizeContextSettings({
+        ...(normalizedConversation.contextSettings ?? normalizeContextSettings()),
+        ...(request.body.contextSettings ?? {})
+      });
+    }
+    if (request.body.summary !== undefined) {
+      normalizedConversation.summary = normalizeConversationSummary(request.body.summary);
+    }
+    normalizedConversation.updatedAt = now();
+    Object.assign(conversation, normalizedConversation);
     return conversation;
   });
 
@@ -1440,8 +2364,10 @@ app.post("/api/conversations/:id/regenerate", async (request, response) => {
     }
   }
 
+  Object.assign(conversation, normalizeConversationState(conversation));
   const character = data.characters.find((item) => item.id === conversation.characterId);
   const reply = await generateAssistantReply({ data, conversation, character });
+  Object.assign(conversation, reply.conversation ?? conversation);
   const assistantMessage = {
     id: randomUUID(),
     role: "assistant",
@@ -1471,12 +2397,14 @@ app.post("/api/conversations/:id/messages", async (request, response) => {
     return;
   }
 
+  Object.assign(conversation, normalizeConversationState(conversation));
   const character = data.characters.find((item) => item.id === conversation.characterId);
 
   conversation.messages.push(userMessage);
   conversation.updatedAt = now();
 
   const reply = await generateAssistantReply({ data, conversation, character });
+  Object.assign(conversation, reply.conversation ?? conversation);
 
   const assistantMessage = {
     id: randomUUID(),
@@ -1492,11 +2420,69 @@ app.post("/api/conversations/:id/messages", async (request, response) => {
   response.status(201).json({ userMessage, assistantMessage, conversation });
 });
 
+app.patch("/api/conversations/:id/memory/:memoryId", async (request, response) => {
+  const updated = await store.update((data) => {
+    const conversation = data.conversations.find((item) => item.id === request.params.id);
+    if (!conversation) return null;
+    Object.assign(conversation, normalizeConversationState(conversation));
+    const memoryItem = (conversation.memoryItems ?? []).find((item) => item.id === request.params.memoryId);
+    if (!memoryItem) return null;
+    if (request.body.content !== undefined) {
+      const content = String(request.body.content ?? "").trim();
+      if (!content) {
+        throw new Error("记忆内容不能为空。");
+      }
+      memoryItem.content = content;
+    }
+    if (request.body.type !== undefined && memoryTypeOptions.has(String(request.body.type ?? "").trim())) {
+      memoryItem.type = String(request.body.type).trim();
+    }
+    if (request.body.pinned !== undefined) {
+      memoryItem.pinned = Boolean(request.body.pinned);
+    }
+    if (request.body.disabled !== undefined) {
+      memoryItem.disabled = Boolean(request.body.disabled);
+    }
+    memoryItem.updatedAt = now();
+    conversation.updatedAt = now();
+    return conversation;
+  });
+
+  if (!updated) {
+    response.status(404).json({ error: "Conversation or memory item not found." });
+    return;
+  }
+
+  response.json(updated);
+});
+
+app.delete("/api/conversations/:id/memory/:memoryId", async (request, response) => {
+  const updated = await store.update((data) => {
+    const conversation = data.conversations.find((item) => item.id === request.params.id);
+    if (!conversation) return null;
+    Object.assign(conversation, normalizeConversationState(conversation));
+    const before = conversation.memoryItems?.length ?? 0;
+    conversation.memoryItems = (conversation.memoryItems ?? []).filter((item) => item.id !== request.params.memoryId);
+    if ((conversation.memoryItems?.length ?? 0) === before) {
+      return null;
+    }
+    conversation.updatedAt = now();
+    return conversation;
+  });
+
+  if (!updated) {
+    response.status(404).json({ error: "Conversation or memory item not found." });
+    return;
+  }
+
+  response.json(updated);
+});
+
 app.get("/api/presets", (_request, response) => {
   const data = store.snapshot();
   response.json({
     providers: data.providers.map(publicProvider),
-    presets: data.presets
+    presets: normalizePresetResponse(data)
   });
 });
 
@@ -1515,7 +2501,7 @@ app.put("/api/presets", async (request, response) => {
       data.presets = normalizePresetSet(data, request.body.presets ?? data.presets);
       return {
         providers: data.providers.map(publicProvider),
-        presets: data.presets
+        presets: normalizePresetResponse(data)
       };
     });
     response.json(updated);
@@ -1565,7 +2551,9 @@ app.post("/api/providers/test-chat", async (request, response) => {
         model,
         temperature: 0.2,
         topP: 1,
-        maxTokens: 80
+        maxTokens: 80,
+        frequencyPenalty: 0,
+        presencePenalty: 0
       },
       messages: [{ role: "user", content: request.body.prompt ?? "请只回复：已连接。" }]
     });
@@ -1582,21 +2570,14 @@ app.post("/api/providers/test-chat", async (request, response) => {
 app.get("/api/explore/search", async (request, response) => {
   try {
     const snapshot = store.snapshot();
-    const result = await searchExploreItems({
-      baseUrl: exploreBaseUrl,
+    const result = await searchLocalExploreEntries(snapshot, {
       query: String(request.query.q ?? ""),
       source: String(request.query.source ?? "all"),
       page: Number(request.query.page ?? 1),
       perPage: Number(request.query.perPage ?? request.query.per_page ?? 24),
-      selectedTags: normalizeTags(String(request.query.tags ?? "")),
-      includeAdult: request.query.includeAdult === "true",
-      importedUrls: importedSourceUrls(snapshot)
+      selectedTags: normalizeTags(String(request.query.tags ?? ""))
     });
-    response.json({
-      ...result,
-      items: localizeExploreSearchItems(snapshot, result.items),
-      sourceConfigured: hasExploreSources(exploreBaseUrl)
-    });
+    response.json(result);
   } catch (error) {
     response.status(400).json({ error: error.message ?? "探索搜索失败。" });
   }
@@ -1604,81 +2585,39 @@ app.get("/api/explore/search", async (request, response) => {
 
 app.get("/api/explore/items/:source/:id", async (request, response) => {
   try {
-    const snapshot = store.snapshot();
-    const detail = await fetchExploreItemDetail({
-      baseUrl: exploreBaseUrl,
-      source: request.params.source,
-      id: request.params.id,
-      importedUrls: importedSourceUrls(snapshot)
-    });
-    response.json(applyExploreLocalization(snapshot, detail));
+    response.json(await getLocalExploreDetail(store.snapshot(), request.params.source, request.params.id));
   } catch (error) {
     response.status(400).json({ error: error.message ?? "读取探索详情失败。" });
   }
 });
 
 app.post("/api/explore/items/:source/:id/translate", async (request, response) => {
-  try {
-    const snapshot = store.snapshot();
-    const stored = getStoredExploreTranslation(snapshot, request.params.source, request.params.id);
-    const detail = await fetchExploreItemDetail({
-      baseUrl: exploreBaseUrl,
-      source: request.params.source,
-      id: request.params.id,
-      importedUrls: importedSourceUrls(snapshot)
-    });
-    if (stored) {
-      response.json(applyExploreLocalization(snapshot, detail));
-      return;
-    }
-    const translated = await maybeTranslateExploreDetail(snapshot, detail);
-    const localized = await store.update((data) => {
-      const key = getExploreTranslationKey(request.params.source, request.params.id);
-      data.exploreTranslations[key] = {
-        name: translated.item.name,
-        description: translated.detail.description,
-        firstMessage: translated.detail.firstMessage,
-        personality: translated.detail.personality,
-        scenario: translated.detail.scenario,
-        updatedAt: now()
-      };
-      return applyExploreLocalization(data, detail);
-    });
-    response.json(localized);
-  } catch (error) {
-    response.status(400).json({ error: error.message ?? "翻译探索详情失败。" });
-  }
+  response.status(403).json({ error: "探索库为只读公共内容，不支持在界面内翻译或修改。" });
 });
 
 app.get("/api/explore/image/remote/:hash", async (request, response) => {
-  if (!exploreBaseUrl) {
-    response.status(404).end();
-    return;
-  }
-
-  const variant = normalizeExploreImageVariant(String(request.query.variant ?? "thumb"));
-  const cacheKey = `remote:${request.params.hash}:${variant}`;
-  try {
-    const { buffer } = await fetchExploreImageAsset({
-      baseUrl: exploreBaseUrl,
-      hash: request.params.hash
-    });
-    await sendExploreImage({ response, cacheKey, buffer, variant });
-  } catch {
-    response.status(404).end();
-  }
+  response.status(404).end();
 });
 
 app.get("/api/explore/image/source/:source/:id", async (request, response) => {
   const variant = normalizeExploreImageVariant(String(request.query.variant ?? "thumb"));
-  const cacheKey = `source:${request.params.source}:${request.params.id}:${variant}`;
   try {
-    const { buffer } = await fetchExploreImageAsset({
-      baseUrl: exploreBaseUrl,
-      source: request.params.source,
-      id: request.params.id
-    });
-    await sendExploreImage({ response, cacheKey, buffer, variant });
+    const source = request.params.source;
+    const id = request.params.id;
+    const diskPath = getLocalExploreDiskImagePath(source, id, variant);
+    let buffer;
+    try {
+      buffer = await fs.readFile(diskPath);
+    } catch (error) {
+      if (variant === "full") {
+        buffer = await fs.readFile(getLocalExploreDiskImagePath(source, id, "thumb"));
+      } else {
+        throw error;
+      }
+    }
+    response.setHeader("cache-control", "public, max-age=1800");
+    response.setHeader("content-type", "image/webp");
+    response.send(buffer);
   } catch {
     response.status(404).end();
   }
@@ -1688,15 +2627,14 @@ app.post("/api/explore/items/:source/:id/import", async (request, response) => {
   try {
     const source = request.params.source;
     const id = request.params.id;
-    const shouldTranslate = request.body?.translate === true;
     const snapshot = store.snapshot();
+    const detail = await getLocalExploreDetail(snapshot, source, id);
     const explorePayload = await fetchExploreImportPayload({
       baseUrl: exploreBaseUrl,
       source,
       id
     });
-    const sourceUrl = explorePayload.sourceInfo.url;
-    const sourceInfo = explorePayload.sourceInfo;
+    const sourceUrl = String(explorePayload.sourceInfo?.url ?? detail.item.sourceUrl ?? "").trim();
     const existingCharacter = (snapshot.characters ?? []).find((item) => item.source?.url === sourceUrl);
     if (existingCharacter) {
       response.json({ type: "character", item: existingCharacter, alreadyImported: true });
@@ -1708,13 +2646,14 @@ app.post("/api/explore/items/:source/:id/import", async (request, response) => {
       return;
     }
 
-    const item = explorePayload.item;
-    const detail = explorePayload.detail;
-
-    if (item.type === "worldbook" && isExplicitWorldbookPayload(detail)) {
+    if (detail.item.type === "worldbook" && isExplicitWorldbookPayload(explorePayload.detail)) {
       const worldbook = {
-        ...normalizeWorldbook(detail),
-        source: sourceInfo
+        ...normalizeWorldbook(explorePayload.detail),
+        source: {
+          name: detail.item.sourceLabel || detail.item.source,
+          url: sourceUrl,
+          license: detail.item.license || explorePayload.sourceInfo?.license || undefined
+        }
       };
       const created = await store.update((data) => {
         data.worldbooks.unshift(worldbook);
@@ -1724,29 +2663,68 @@ app.post("/api/explore/items/:source/:id/import", async (request, response) => {
       return;
     }
 
-    let payload = null;
+    let localAvatarUrl = "";
     if (explorePayload.cardBuffer) {
-      const isPng =
-        explorePayload.cardContentType.includes("png") ||
-        explorePayload.cardBuffer.subarray(0, 8).toString("hex") === "89504e470d0a1a0a";
-      if (isPng) {
-        payload = parsePngCharacterCard(explorePayload.cardBuffer);
+      localAvatarUrl = await saveBufferToUploads(
+        explorePayload.cardBuffer,
+        explorePayload.cardContentType,
+        `${detail.item.name || "explore-character"}.png`
+      );
+    } else if (explorePayload.item.imageUrl || explorePayload.item.thumbnailUrl) {
+      const remoteImageUrl = explorePayload.item.imageUrl || explorePayload.item.thumbnailUrl;
+      const imageResponse = await fetchWithTimeout(remoteImageUrl, {}, 15000);
+      if (!imageResponse.ok) {
+        throw new Error("远程图片不可用或网络异常，无法完成导入。");
       }
+      const imageBuffer = Buffer.from(await imageResponse.arrayBuffer());
+      localAvatarUrl = await saveBufferToUploads(
+        imageBuffer,
+        imageResponse.headers.get("content-type") ?? "",
+        `${detail.item.name || "explore-character"}`
+      );
     }
 
-    const characterPayload = payload ?? detail.definition ?? detail.data ?? detail;
-    let character = {
-      ...normalizeCharacter(characterPayload),
-      source: sourceInfo
+    const character = {
+      ...normalizeCharacter({
+        ...(explorePayload.detail?.definition ?? explorePayload.detail?.data ?? explorePayload.detail ?? {}),
+        name: explorePayload.item?.name || detail.item.name,
+        description: detail.detail.description,
+        first_mes:
+          explorePayload.detail?.first_mes ??
+          explorePayload.detail?.firstMessage ??
+          explorePayload.detail?.definition?.first_mes ??
+          explorePayload.detail?.data?.first_mes ??
+          detail.detail.firstMessage,
+        personality:
+          explorePayload.detail?.personality ??
+          explorePayload.detail?.definition?.personality ??
+          explorePayload.detail?.data?.personality ??
+          detail.detail.personality,
+        scenario:
+          explorePayload.detail?.scenario ??
+          explorePayload.detail?.definition?.scenario ??
+          explorePayload.detail?.data?.scenario ??
+          detail.detail.scenario,
+        creator_notes:
+          explorePayload.detail?.creator_notes ??
+          detail.item.author ??
+          detail.item.sourceLabel ??
+          "",
+        tags: detail.item.tags
+      }),
+      source: {
+        name: detail.item.sourceLabel || detail.item.source,
+        url: sourceUrl,
+        license: detail.item.license || explorePayload.sourceInfo?.license || undefined
+      },
+      avatarUrl: localAvatarUrl
     };
-    if (shouldTranslate) {
-      character = await maybeTranslateCharacterFields(store.snapshot(), character);
-    }
+
     const created = await store.update((data) => {
       data.characters.unshift(character);
       return character;
     });
-    response.status(201).json({ type: "character", item: created, alreadyImported: false, downloadUrl: explorePayload.downloadUrl });
+    response.status(201).json({ type: "character", item: created, alreadyImported: false });
   } catch (error) {
     response.status(400).json({ error: error.message ?? "探索导入失败。" });
   }
@@ -1893,6 +2871,7 @@ app.use((error, _request, response, _next) => {
 });
 
 await store.init();
+await loadExploreManifest();
 app.listen(port, () => {
   console.log(`LumenTale API listening on http://localhost:${port}`);
 });

@@ -5,6 +5,9 @@ export type Character = {
   description: string;
   personality: string;
   scenario: string;
+  promptPrefix?: string;
+  promptNotes?: string;
+  promptSuffix?: string;
   firstMessage: string;
   exampleDialog: string;
   tags: string[];
@@ -84,9 +87,44 @@ export type Conversation = {
   temperature?: number;
   topP?: number;
   maxTokens?: number;
+  frequencyPenalty?: number;
+  presencePenalty?: number;
+  promptPrefix?: string;
+  promptNotes?: string;
+  promptSuffix?: string;
+  summary?: {
+    short: string;
+    long: string;
+    updatedAt: string;
+    sourceUpToMessageId: string;
+  };
+  memoryItems?: ConversationMemoryItem[];
+  contextSettings?: ConversationContextSettings;
   messages: Message[];
   createdAt: string;
   updatedAt: string;
+};
+
+export type ConversationMemoryItem = {
+  id: string;
+  scope: "conversation" | "global";
+  type: "user_profile" | "relationship" | "goal" | "world_state" | "preference" | "constraint";
+  content: string;
+  confidence: number;
+  sourceMessageIds: string[];
+  updatedAt: string;
+  lastUsedAt: string;
+  pinned?: boolean;
+  disabled?: boolean;
+};
+
+export type ConversationContextSettings = {
+  enableSummary: boolean;
+  enableMemory: boolean;
+  summaryStyle: "balanced";
+  memoryMode: "auto";
+  maxMemoryItems: number;
+  targetInputBudget?: number;
 };
 
 export type Provider = {
@@ -95,6 +133,7 @@ export type Provider = {
   type: string;
   baseUrl: string;
   apiKey: string;
+  group?: string;
   enabled: boolean;
 };
 
@@ -113,6 +152,8 @@ export type Preset = {
   temperature: number;
   topP: number;
   maxTokens: number;
+  frequencyPenalty: number;
+  presencePenalty: number;
   active: boolean;
 };
 
@@ -142,8 +183,18 @@ export type PromptPreview = {
   worldPack?: WorldPack;
   preset?: Preset;
   activeEntries: Array<WorldbookEntry & { worldbookId: string; worldbookName: string }>;
+  memoryItemsUsed: ConversationMemoryItem[];
+  summary?: Conversation["summary"];
+  contextSettings?: ConversationContextSettings;
   messages: Array<{ role: Message["role"]; content: string }>;
   approxTokens: number;
+  budget: {
+    contextWindowEstimate: number;
+    reservedOutputBudget: number;
+    targetInputBudget: number;
+    usedInputTokens: number;
+  };
+  droppedMessageCount: number;
 };
 
 export type SystemStatus = {
@@ -151,7 +202,9 @@ export type SystemStatus = {
   appName: string;
   time: string;
   mode: string;
+  dataRoot: string;
   dataPath: string;
+  providerSecretsPath: string;
   uploadsPath: string;
   activePreset: { id: string; name: string; model: string } | null;
   activeProvider: { id: string; name: string; baseUrl: string; enabled: boolean } | null;
@@ -163,8 +216,10 @@ export type ExploreItem = {
   sourceLabel?: string;
   type: "character" | "worldbook";
   name: string;
+  cardName?: string;
   author: string;
   description: string;
+  cardSummary?: string;
   originalDescription?: string;
   tags: string[];
   thumbnailUrl: string;
@@ -181,6 +236,7 @@ export type ExploreSearchResponse = {
   sourceConfigured?: boolean;
   items: ExploreItem[];
   availableTags?: string[];
+  availableSources?: Array<{ id: string; label: string }>;
   total: number;
   page: number;
   perPage: number;

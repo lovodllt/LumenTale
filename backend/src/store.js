@@ -1,4 +1,5 @@
 import fs from "node:fs/promises";
+import { homedir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { randomUUID } from "node:crypto";
@@ -12,10 +13,119 @@ const playModeIsolationVersion = 1;
 const providerIdMigrationVersion = 1;
 const assetDisplayNameMigrationVersion = 1;
 const characterTagCleanupVersion = 1;
+const conversationContextVersion = 1;
+const providerSecretsFileName = "provider-secrets.json";
 const obsoleteFixtureSources = new Set([
   "https://raw.githubusercontent.com/SillyTavern/SillyTavern-Content/main/assets/character/default_CodingSensei.png",
   "https://raw.githubusercontent.com/SillyTavern/SillyTavern/release/default/content/Eldoria.json"
 ]);
+
+const isRecord = (value) => Boolean(value) && typeof value === "object" && !Array.isArray(value);
+
+const pathExists = async (targetPath) => {
+  try {
+    await fs.access(targetPath);
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+const copyDirContents = async (sourceDir, targetDir) => {
+  const entries = await fs.readdir(sourceDir, { withFileTypes: true });
+  for (const entry of entries) {
+    await fs.cp(path.join(sourceDir, entry.name), path.join(targetDir, entry.name), {
+      recursive: true,
+      force: false,
+      errorOnExist: false
+    });
+  }
+};
+
+const sanitizeProviderForStorage = (provider) => ({
+  ...provider,
+  apiKey: ""
+});
+
+const sanitizeProvidersForStorage = (providers = []) => {
+  const providerApiKeys = {};
+  const sanitizedProviders = providers.map((provider) => {
+    const providerId = String(provider.id ?? "").trim();
+    const apiKey = String(provider.apiKey ?? "");
+    if (providerId && apiKey) {
+      providerApiKeys[providerId] = apiKey;
+    }
+    return sanitizeProviderForStorage(provider);
+  });
+
+  return { sanitizedProviders, providerApiKeys };
+};
+
+const sanitizeProvidersForExport = (providers = []) => providers.map(sanitizeProviderForStorage);
+
+const normalizeProviderSecretsPayload = (value) => {
+  if (!isRecord(value)) return {};
+  return Object.fromEntries(
+    Object.entries(value)
+      .map(([key, secret]) => [String(key).trim(), String(secret ?? "")])
+      .filter(([key, secret]) => key && secret)
+  );
+};
+
+const mergeProvidersWithSecrets = (providers = [], providerSecrets = {}) => {
+  const nextSecrets = { ...normalizeProviderSecretsPayload(providerSecrets) };
+  let changed = false;
+
+  const mergedProviders = providers.map((provider) => {
+    const providerId = String(provider.id ?? "").trim();
+    const inlineApiKey = String(provider.apiKey ?? "");
+    const storedApiKey = providerId ? String(nextSecrets[providerId] ?? "") : "";
+    const apiKey = inlineApiKey || storedApiKey;
+
+    if (providerId && inlineApiKey && nextSecrets[providerId] !== inlineApiKey) {
+      nextSecrets[providerId] = inlineApiKey;
+      changed = true;
+    }
+
+    if (provider.apiKey !== apiKey) {
+      changed = true;
+    }
+
+    return {
+      ...provider,
+      apiKey
+    };
+  });
+
+  const activeProviderIds = new Set(
+    mergedProviders.map((provider) => String(provider.id ?? "").trim()).filter(Boolean)
+  );
+  for (const providerId of Object.keys(nextSecrets)) {
+    if (!activeProviderIds.has(providerId)) {
+      delete nextSecrets[providerId];
+      changed = true;
+    }
+  }
+
+  return {
+    providers: mergedProviders,
+    providerSecrets: nextSecrets,
+    changed
+  };
+};
+
+const defaultUserDataRoot = () => {
+  if (process.platform === "win32") {
+    return process.env.APPDATA || path.join(homedir(), "AppData", "Roaming");
+  }
+  if (process.platform === "darwin") {
+    return path.join(homedir(), "Library", "Application Support");
+  }
+  return process.env.XDG_DATA_HOME || path.join(homedir(), ".local", "share");
+};
+
+const resolveDefaultUserDataDir = (appName = "LumenTale") =>
+  path.join(defaultUserDataRoot(), appName);
 
 const readFixtureJson = async (filename) => {
   const raw = await fs.readFile(path.join(fixtureSeedDir, filename), "utf8");
@@ -47,6 +157,49 @@ const normalizeTagList = (tags = []) =>
       .map((tag) => tag.trim())
       .filter((tag) => tag && tag !== "原创" && tag !== "原创内容")
   )].slice(0, 6);
+
+const normalizeConversationContextSettings = (value = {}) => ({
+  enableSummary: value?.enableSummary !== false,
+  enableMemory: value?.enableMemory !== false,
+  summaryStyle: "balanced",
+  memoryMode: "auto",
+  maxMemoryItems: Math.min(12, Math.max(1, Number(value?.maxMemoryItems) || 6)),
+  targetInputBudget: value?.targetInputBudget === undefined ? undefined : Math.min(12000, Math.max(512, Number(value.targetInputBudget) || 0))
+});
+
+const normalizeConversationSummary = (value) => {
+  if (!value || typeof value !== "object") return undefined;
+  const short = String(value.short ?? "").trim();
+  const long = String(value.long ?? "").trim();
+  const updatedAt = String(value.updatedAt ?? "").trim();
+  const sourceUpToMessageId = String(value.sourceUpToMessageId ?? "").trim();
+  if (!short && !long && !sourceUpToMessageId) return undefined;
+  return {
+    short,
+    long,
+    updatedAt,
+    sourceUpToMessageId
+  };
+};
+
+const normalizeConversationMemoryItem = (item = {}) => {
+  const content = String(item.content ?? "").trim();
+  if (!content) return null;
+  return {
+    id: String(item.id ?? randomUUID()),
+    scope: String(item.scope ?? "").trim() === "global" ? "global" : "conversation",
+    type: String(item.type ?? "preference").trim() || "preference",
+    content,
+    confidence: Math.min(1, Math.max(0, Number(item.confidence) || 0.72)),
+    sourceMessageIds: Array.isArray(item.sourceMessageIds)
+      ? item.sourceMessageIds.map((value) => String(value ?? "").trim()).filter(Boolean).slice(0, 10)
+      : [],
+    updatedAt: String(item.updatedAt ?? now()),
+    lastUsedAt: String(item.lastUsedAt ?? ""),
+    pinned: item.pinned === true,
+    disabled: item.disabled === true
+  };
+};
 
 const findBySource = (items, fixture) =>
   items.find((item) => item.source?.url && item.source.url === fixture.source?.url) ??
@@ -229,6 +382,7 @@ const seedStore = () => {
         type: "openai-compatible",
         baseUrl: "http://localhost:11434/v1",
         apiKey: "",
+        group: "",
         enabled: true
       },
       {
@@ -237,6 +391,7 @@ const seedStore = () => {
         type: "openai-compatible",
         baseUrl: "https://api.openai.com/v1",
         apiKey: "",
+        group: "",
         enabled: false
       }
     ],
@@ -250,6 +405,8 @@ const seedStore = () => {
         temperature: 0.7,
         topP: 0.9,
         maxTokens: 1024,
+        frequencyPenalty: 0,
+        presencePenalty: 0,
         active: true
       },
       {
@@ -261,6 +418,8 @@ const seedStore = () => {
         temperature: 0.65,
         topP: 0.9,
         maxTokens: 1024,
+        frequencyPenalty: 0,
+        presencePenalty: 0,
         active: false
       }
     ],
@@ -336,28 +495,116 @@ const applyCharacterTagCleanupMigration = (data) => {
   return changed;
 };
 
+const applyConversationContextMigration = (data) => {
+  ensureCollections(data);
+  let changed = (data.meta.conversationContextVersion ?? 0) < conversationContextVersion;
+
+  for (const conversation of data.conversations) {
+    const nextSettings = normalizeConversationContextSettings(conversation.contextSettings);
+    if (JSON.stringify(nextSettings) !== JSON.stringify(conversation.contextSettings ?? {})) {
+      conversation.contextSettings = nextSettings;
+      changed = true;
+    }
+
+    const nextSummary = normalizeConversationSummary(conversation.summary);
+    if (JSON.stringify(nextSummary ?? null) !== JSON.stringify(conversation.summary ?? null)) {
+      conversation.summary = nextSummary;
+      changed = true;
+    }
+
+    const nextMemoryItems = Array.isArray(conversation.memoryItems)
+      ? conversation.memoryItems.map(normalizeConversationMemoryItem).filter(Boolean)
+      : [];
+    if (JSON.stringify(nextMemoryItems) !== JSON.stringify(conversation.memoryItems ?? [])) {
+      conversation.memoryItems = nextMemoryItems;
+      changed = true;
+    } else if (!Array.isArray(conversation.memoryItems)) {
+      conversation.memoryItems = nextMemoryItems;
+      changed = true;
+    }
+  }
+
+  data.meta.conversationContextVersion = conversationContextVersion;
+  return changed;
+};
+
 const normalizeStoreData = (data) => {
   ensureCollections(data);
   let changed = false;
   changed = applyProviderIdMigration(data) || changed;
   changed = applyAssetDisplayNameMigration(data) || changed;
   changed = applyCharacterTagCleanupMigration(data) || changed;
+  changed = applyConversationContextMigration(data) || changed;
   return changed;
 };
 
 export class JsonStore {
-  constructor(dataDir) {
+  constructor(dataDir, options = {}) {
     this.dataDir = dataDir;
+    this.legacyDataDir = options.legacyDataDir ? path.resolve(options.legacyDataDir) : null;
     this.filePath = path.join(dataDir, "store.json");
+    this.secretsPath = path.join(dataDir, providerSecretsFileName);
     this.data = null;
+    this.providerSecrets = {};
+  }
+
+  async migrateLegacyDataDir() {
+    if (!this.legacyDataDir || this.legacyDataDir === this.dataDir) {
+      return;
+    }
+
+    const targetAlreadyInitialized =
+      await pathExists(this.filePath) ||
+      await pathExists(this.secretsPath) ||
+      await pathExists(path.join(this.dataDir, "uploads")) ||
+      await pathExists(path.join(this.dataDir, "explore-cache"));
+
+    if (targetAlreadyInitialized || !(await pathExists(this.legacyDataDir))) {
+      return;
+    }
+
+    await fs.mkdir(this.dataDir, { recursive: true });
+    await copyDirContents(this.legacyDataDir, this.dataDir);
+  }
+
+  async loadProviderSecrets() {
+    try {
+      const raw = await fs.readFile(this.secretsPath, "utf8");
+      const parsed = JSON.parse(raw);
+      return normalizeProviderSecretsPayload(parsed?.providerApiKeys);
+    } catch (error) {
+      if (error?.code === "ENOENT") {
+        return {};
+      }
+      throw error;
+    }
+  }
+
+  mergeProviderSecrets() {
+    ensureCollections(this.data);
+    const merged = mergeProvidersWithSecrets(this.data.providers, this.providerSecrets);
+    this.data.providers = merged.providers;
+    this.providerSecrets = merged.providerSecrets;
+    return merged.changed;
+  }
+
+  exportSnapshot() {
+    const snapshot = this.snapshot();
+    snapshot.providers = sanitizeProvidersForExport(snapshot.providers);
+    return snapshot;
   }
 
   async init() {
+    await this.migrateLegacyDataDir();
     await fs.mkdir(this.dataDir, { recursive: true });
+    this.providerSecrets = await this.loadProviderSecrets();
     try {
       const raw = await fs.readFile(this.filePath, "utf8");
       this.data = JSON.parse(raw);
       let migrated = false;
+      if (this.mergeProviderSecrets()) {
+        migrated = true;
+      }
       if (normalizeStoreData(this.data)) {
         migrated = true;
       }
@@ -402,6 +649,7 @@ export class JsonStore {
         throw error;
       }
       this.data = seedStore();
+      this.mergeProviderSecrets();
       await applyFixtureSeed(this.data);
       pruneLegacyInventedSeed(this.data);
       applyPlayModeIsolation(this.data);
@@ -417,10 +665,19 @@ export class JsonStore {
   async save() {
     ensureCollections(this.data);
     normalizeStoreData(this.data);
-    const payload = JSON.stringify(this.data, null, 2);
+    this.mergeProviderSecrets();
+    const payloadData = structuredClone(this.data);
+    const { sanitizedProviders, providerApiKeys } = sanitizeProvidersForStorage(payloadData.providers);
+    payloadData.providers = sanitizedProviders;
+    const payload = JSON.stringify(payloadData, null, 2);
+    const secretsPayload = JSON.stringify({ providerApiKeys }, null, 2);
     const tempPath = `${this.filePath}.${process.pid}.${Date.now()}.tmp`;
+    const secretsTempPath = `${this.secretsPath}.${process.pid}.${Date.now()}.tmp`;
     await fs.writeFile(tempPath, payload, "utf8");
     await fs.rename(tempPath, this.filePath);
+    await fs.writeFile(secretsTempPath, secretsPayload, "utf8");
+    await fs.rename(secretsTempPath, this.secretsPath);
+    this.providerSecrets = providerApiKeys;
   }
 
   async update(mutator) {
@@ -438,4 +695,4 @@ export class JsonStore {
   }
 }
 
-export { now };
+export { now, resolveDefaultUserDataDir };

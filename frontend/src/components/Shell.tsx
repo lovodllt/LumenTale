@@ -99,7 +99,7 @@ export function Shell({ title, error, theme, onThemeToggle, children }: ShellPro
 
 export function Avatar({ name, color, imageUrl }: { name: string; color?: string; imageUrl?: string }) {
   return (
-    <div className="avatar" style={{ background: color ?? "#8fb8c9" }}>
+    <div className="avatar" style={{ background: imageUrl ? "transparent" : color ?? "#8fb8c9" }}>
       {imageUrl ? <img src={imageUrl} alt="" /> : name.slice(0, 1)}
     </div>
   );

@@ -11,6 +11,14 @@ npm run dev
 
 The frontend runs at `http://localhost:5173` and the backend runs at `http://localhost:8787`.
 
+Runtime data is stored outside the repository by default. Chats, imported content, uploaded files, provider configuration, and API keys are separated from source code and frontend build output.
+
+- macOS: `~/Library/Application Support/LumenTale`
+- Linux: `~/.local/share/LumenTale`
+- Windows: `%APPDATA%\\LumenTale`
+
+Set `LUMENTALE_DATA_DIR` to override the storage location explicitly.
+
 To stop the background dev services started by Codex:
 
 ```bash
@@ -34,7 +42,6 @@ backend/
     server.js
     store.js
     importers.js
-  data/
 frontend/
   src/
     components/

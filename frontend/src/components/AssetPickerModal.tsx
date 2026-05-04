@@ -8,6 +8,7 @@ type AssetPickerModalProps = {
   emptyText: string;
   onClose: () => void;
   onSelect: (asset: Asset) => void;
+  onUpload?: () => void;
 };
 
 export function AssetPickerModal({
@@ -16,7 +17,8 @@ export function AssetPickerModal({
   title,
   emptyText,
   onClose,
-  onSelect
+  onSelect,
+  onUpload
 }: AssetPickerModalProps) {
   if (!isOpen) return null;
 
@@ -27,9 +29,16 @@ export function AssetPickerModal({
           <div>
             <h2>{title}</h2>
           </div>
-          <button className="icon-button" onClick={onClose} title="关闭">
-            <X size={17} />
-          </button>
+          <div className="button-row">
+            {onUpload && (
+              <button className="ghost-button" type="button" onClick={onUpload}>
+                <Image size={16} /> 本地上传
+              </button>
+            )}
+            <button className="icon-button" onClick={onClose} title="关闭">
+              <X size={17} />
+            </button>
+          </div>
         </div>
 
         <div className="asset-picker-grid">

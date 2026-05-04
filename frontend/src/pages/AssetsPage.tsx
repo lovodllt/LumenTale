@@ -1,7 +1,8 @@
 import { ChangeEvent, useMemo, useRef, useState } from "react";
-import { Bot, Boxes, Image, ImagePlus, MessageSquare, Trash2, Upload } from "lucide-react";
+import { Bot, Boxes, ChevronDown, Image, ImagePlus, MessageSquare, Trash2, Upload } from "lucide-react";
 import { api } from "../lib/api";
 import type { Asset, Character, Conversation, WorldPack } from "../lib/types";
+import { useAutoDismissMessage } from "../lib/useAutoDismissMessage";
 
 const assetKinds = [
   {
@@ -48,7 +49,7 @@ export function AssetsPage({
   onRefresh
 }: AssetsPageProps) {
   const inputRef = useRef<HTMLInputElement>(null);
-  const [notice, setNotice] = useState("");
+  const [notice, setNotice] = useAutoDismissMessage();
   const [error, setError] = useState("");
   const [workingAssetId, setWorkingAssetId] = useState("");
   const [uploadKind, setUploadKind] = useState<(typeof assetKinds)[number]["id"]>("character-avatar");
@@ -140,12 +141,15 @@ export function AssetsPage({
           <h2>素材库</h2>
           <p>这里是整个项目共用的本地图片仓。角色头像、世界封面和聊天插图都从这里复用，不再分散上传。</p>
         </div>
-        <div className="button-row">
-          <select value={uploadKind} onChange={(event) => setUploadKind(event.target.value as (typeof assetKinds)[number]["id"])}>
-            {assetKinds.map((kind) => (
-              <option key={kind.id} value={kind.id}>{kind.label}</option>
-            ))}
-          </select>
+        <div className="button-row asset-toolbar-row">
+          <label className="toolbar-select asset-kind-select">
+            <select value={uploadKind} onChange={(event) => setUploadKind(event.target.value as (typeof assetKinds)[number]["id"])}>
+              {assetKinds.map((kind) => (
+                <option key={kind.id} value={kind.id}>{kind.label}</option>
+              ))}
+            </select>
+            <ChevronDown size={16} aria-hidden="true" />
+          </label>
           <input ref={inputRef} className="hidden-input" type="file" accept="image/*" onChange={upload} />
           <button className="primary-button" onClick={() => inputRef.current?.click()}>
             <Upload size={16} /> 上传图片

@@ -6,7 +6,11 @@
   "scripts": {
     "dev": "node --watch src/server.js",
     "start": "node src/server.js",
-    "test": "node --test test/*.test.js"
+    "test": "node --test test/*.test.js",
+    "build:explore-cache": "node src/build-explore-cache.js",
+    "localize:explore-cache": "node src/localize-explore-cache.js",
+    "localize:explore-cache:full": "EXPLORE_LOCALIZE_MODE=full node src/localize-explore-cache.js",
+    "refresh:explore-cache": "npm run build:explore-cache && npm run localize:explore-cache"
   },
   "dependencies": {
     "cors": "^2.8.5",

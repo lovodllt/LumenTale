@@ -3,7 +3,9 @@ import {
   Bot,
   Boxes,
   Check,
+  Download,
   Eye,
+  Import,
   ImagePlus,
   LoaderCircle,
   ListRestart,
@@ -22,8 +24,22 @@ import {
 } from "lucide-react";
 import { useNavigate, useParams } from "react-router-dom";
 import { api } from "../lib/api";
-import type { Asset, Character, Conversation, Message, Preset, PromptPreview, Provider, ProviderModel, WorldPack, Worldbook } from "../lib/types";
+import type {
+  Asset,
+  Character,
+  Conversation,
+  ConversationMemoryItem,
+  Message,
+  Preset,
+  PromptPreview,
+  Provider,
+  ProviderModel,
+  WorldPack,
+  Worldbook
+} from "../lib/types";
+import { useAutoDismissMessage } from "../lib/useAutoDismissMessage";
 import { AssetPickerModal } from "../components/AssetPickerModal";
+import { RichText } from "../components/RichText";
 import { formatTime } from "../lib/format";
 import { Avatar, EmptyState } from "../components/Shell";
 
@@ -56,24 +72,31 @@ export function ChatPage({
   const { conversationId } = useParams();
   const navigate = useNavigate();
   const assetUploadRef = useRef<HTMLInputElement>(null);
+  const conversationImportRef = useRef<HTMLInputElement>(null);
   const [activeId, setActiveId] = useState(conversationId ?? conversations[0]?.id ?? "");
   const [draft, setDraft] = useState("");
   const [sending, setSending] = useState(false);
-  const [chatNotice, setChatNotice] = useState("");
+  const [chatNotice, setChatNotice] = useAutoDismissMessage();
   const [editingMessageId, setEditingMessageId] = useState<string | null>(null);
   const [editingContent, setEditingContent] = useState("");
   const [promptPreview, setPromptPreview] = useState<PromptPreview | null>(null);
   const [showPrompt, setShowPrompt] = useState(false);
+  const [summaryDraft, setSummaryDraft] = useState("");
   const [showCreateModal, setShowCreateModal] = useState(false);
   const [showAssetPicker, setShowAssetPicker] = useState(false);
   const [assetTarget, setAssetTarget] = useState<AssetTarget>("message");
   const [providerModels, setProviderModels] = useState<ProviderModel[]>([]);
-  const [modelsNotice, setModelsNotice] = useState("");
+  const [modelsNotice, setModelsNotice] = useAutoDismissMessage();
   const [loadingModels, setLoadingModels] = useState(false);
   const [modelDraft, setModelDraft] = useState("");
   const [temperatureDraft, setTemperatureDraft] = useState("");
   const [topPDraft, setTopPDraft] = useState("");
   const [maxTokensDraft, setMaxTokensDraft] = useState("");
+  const [frequencyPenaltyDraft, setFrequencyPenaltyDraft] = useState("");
+  const [presencePenaltyDraft, setPresencePenaltyDraft] = useState("");
+  const [promptPrefixDraft, setPromptPrefixDraft] = useState("");
+  const [promptNotesDraft, setPromptNotesDraft] = useState("");
+  const [promptSuffixDraft, setPromptSuffixDraft] = useState("");
   const [hideConversationPane, setHideConversationPane] = useState(false);
   const [hideContextPane, setHideContextPane] = useState(false);
   const [selectionMode, setSelectionMode] = useState(false);
@@ -82,6 +105,7 @@ export function ChatPage({
   const [newWorldPackId, setNewWorldPackId] = useState(worldPacks[0]?.id ?? "");
   const [newPresetId, setNewPresetId] = useState(presets.find((item) => item.active)?.id ?? presets[0]?.id ?? "");
   const [selectedConversationIds, setSelectedConversationIds] = useState<string[]>([]);
+  const [memoryDrafts, setMemoryDrafts] = useState<Record<string, string>>({});
 
   const activeConversation =
     conversations.find((conversation) => conversation.id === (conversationId ?? activeId)) ??
@@ -99,9 +123,23 @@ export function ChatPage({
   const effectiveTemperature = activeConversation?.temperature ?? activePreset?.temperature ?? 0.7;
   const effectiveTopP = activeConversation?.topP ?? activePreset?.topP ?? 0.9;
   const effectiveMaxTokens = activeConversation?.maxTokens ?? activePreset?.maxTokens ?? 1024;
+  const effectiveFrequencyPenalty = activeConversation?.frequencyPenalty ?? activePreset?.frequencyPenalty ?? 0;
+  const effectivePresencePenalty = activeConversation?.presencePenalty ?? activePreset?.presencePenalty ?? 0;
   const activeProvider = providers.find((provider) => provider.id === effectiveProviderId) ?? providers[0];
   const currentLabel = character?.name ?? activeWorldPack?.name ?? "未命名聊天";
   const currentSubtitle = character?.subtitle ?? activeWorldPack?.subtitle ?? "";
+  const activeSummary = activeConversation?.summary;
+  const activeMemoryItems = activeConversation?.memoryItems ?? [];
+  const activeContextSettings = activeConversation?.contextSettings ?? {
+    enableSummary: true,
+    enableMemory: true,
+    summaryStyle: "balanced" as const,
+    memoryMode: "auto" as const,
+    maxMemoryItems: 6
+  };
+  const promptBudgetRatio = promptPreview
+    ? Math.min(100, Math.max(0, Math.round((promptPreview.budget.usedInputTokens / Math.max(promptPreview.budget.targetInputBudget, 1)) * 100)))
+    : 0;
 
   useEffect(() => {
     if (conversationId) {
@@ -142,6 +180,30 @@ export function ChatPage({
   useEffect(() => {
     setMaxTokensDraft(String(effectiveMaxTokens));
   }, [effectiveMaxTokens, activeConversation?.id]);
+
+  useEffect(() => {
+    setFrequencyPenaltyDraft(String(effectiveFrequencyPenalty));
+  }, [effectiveFrequencyPenalty, activeConversation?.id]);
+
+  useEffect(() => {
+    setPresencePenaltyDraft(String(effectivePresencePenalty));
+  }, [effectivePresencePenalty, activeConversation?.id]);
+
+  useEffect(() => {
+    setPromptPrefixDraft(activeConversation?.promptPrefix ?? "");
+    setPromptNotesDraft(activeConversation?.promptNotes ?? "");
+    setPromptSuffixDraft(activeConversation?.promptSuffix ?? "");
+  }, [activeConversation?.id, activeConversation?.promptPrefix, activeConversation?.promptNotes, activeConversation?.promptSuffix]);
+
+  useEffect(() => {
+    setSummaryDraft(activeSummary?.long ?? "");
+  }, [activeSummary?.long, activeConversation?.id]);
+
+  useEffect(() => {
+    setMemoryDrafts(
+      Object.fromEntries((activeMemoryItems ?? []).map((item) => [item.id, item.content]))
+    );
+  }, [activeConversation?.id, activeMemoryItems]);
 
   const recentConversations = useMemo(
     () =>
@@ -333,14 +395,80 @@ export function ChatPage({
 
   const openPromptPreview = async () => {
     if (!activeConversation) return;
-    setPromptPreview(await api.previewPrompt(activeConversation.id));
+    setPromptPreview(await api.fetchConversationContext(activeConversation.id));
     setShowPrompt(true);
+  };
+
+  const exportConversation = async () => {
+    if (!activeConversation) return;
+    const baseName = (activeConversation.title || currentLabel || "conversation").trim() || "conversation";
+    await api.exportConversation(activeConversation.id, `${baseName}.conversation.json`);
+  };
+
+  const importConversation = async (event: ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    if (!file) return;
+    try {
+      const conversation = await api.importConversation(file);
+      await onRefresh();
+      setActiveId(conversation.id);
+      navigate(`/chat/${conversation.id}`);
+      setChatNotice(`已导入聊天「${conversation.title}」`);
+    } catch (error) {
+      setChatNotice(error instanceof Error ? error.message : "导入聊天失败");
+    } finally {
+      event.target.value = "";
+    }
   };
 
   const updateConversationConfig = async (payload: Partial<Conversation>) => {
     if (!activeConversation) return;
     const updated = await api.updateConversation(activeConversation.id, payload);
     onConversationUpdate(updated);
+  };
+
+  const updateConversationSummary = async () => {
+    if (!activeConversation) return;
+    await updateConversationConfig({
+      summary: {
+        short: summaryDraft.trim().slice(0, 120),
+        long: summaryDraft.trim(),
+        updatedAt: new Date().toISOString(),
+        sourceUpToMessageId: activeConversation.messages[activeConversation.messages.length - 1]?.id ?? activeConversation.summary?.sourceUpToMessageId ?? ""
+      }
+    } as Partial<Conversation>);
+    setChatNotice("已更新会话摘要");
+  };
+
+  const updateContextSettings = async (patch: Partial<Conversation["contextSettings"]>) => {
+    if (!activeConversation) return;
+    await updateConversationConfig({
+      contextSettings: {
+        ...activeContextSettings,
+        ...patch
+      }
+    } as Partial<Conversation>);
+  };
+
+  const saveMemoryItem = async (memoryItem: ConversationMemoryItem) => {
+    if (!activeConversation) return;
+    const content = (memoryDrafts[memoryItem.id] ?? memoryItem.content).trim();
+    const updated = await api.updateConversationMemory(activeConversation.id, memoryItem.id, { content });
+    onConversationUpdate(updated);
+    setChatNotice("已更新记忆");
+  };
+
+  const toggleMemoryItem = async (memoryItem: ConversationMemoryItem, patch: Partial<ConversationMemoryItem>) => {
+    if (!activeConversation) return;
+    const updated = await api.updateConversationMemory(activeConversation.id, memoryItem.id, patch);
+    onConversationUpdate(updated);
+  };
+
+  const deleteMemoryItem = async (memoryItem: ConversationMemoryItem) => {
+    if (!activeConversation) return;
+    const updated = await api.deleteConversationMemory(activeConversation.id, memoryItem.id);
+    onConversationUpdate(updated);
+    setChatNotice("已删除记忆");
   };
 
   const applyPresetToConversation = async (presetId: string) => {
@@ -352,7 +480,9 @@ export function ChatPage({
       model: preset.model,
       temperature: preset.temperature,
       topP: preset.topP,
-      maxTokens: preset.maxTokens
+      maxTokens: preset.maxTokens,
+      frequencyPenalty: preset.frequencyPenalty,
+      presencePenalty: preset.presencePenalty
     });
   };
 
@@ -379,7 +509,9 @@ export function ChatPage({
       model: activePreset.model,
       temperature: activePreset.temperature,
       topP: activePreset.topP,
-      maxTokens: activePreset.maxTokens
+      maxTokens: activePreset.maxTokens,
+      frequencyPenalty: activePreset.frequencyPenalty,
+      presencePenalty: activePreset.presencePenalty
     });
   };
 
@@ -391,7 +523,7 @@ export function ChatPage({
   };
 
   const persistNumericConfig = async (
-    field: "temperature" | "topP" | "maxTokens",
+    field: "temperature" | "topP" | "maxTokens" | "frequencyPenalty" | "presencePenalty",
     draftValue: string,
     min: number,
     max: number,
@@ -403,16 +535,22 @@ export function ChatPage({
     const currentValue =
       field === "temperature" ? effectiveTemperature :
       field === "topP" ? effectiveTopP :
-      effectiveMaxTokens;
+      field === "maxTokens" ? effectiveMaxTokens :
+      field === "frequencyPenalty" ? effectiveFrequencyPenalty :
+      effectivePresencePenalty;
     if (normalized === currentValue) {
       if (field === "temperature") setTemperatureDraft(String(currentValue));
       if (field === "topP") setTopPDraft(String(currentValue));
       if (field === "maxTokens") setMaxTokensDraft(String(currentValue));
+      if (field === "frequencyPenalty") setFrequencyPenaltyDraft(String(currentValue));
+      if (field === "presencePenalty") setPresencePenaltyDraft(String(currentValue));
       return;
     }
     if (field === "temperature") setTemperatureDraft(String(normalized));
     if (field === "topP") setTopPDraft(String(normalized));
     if (field === "maxTokens") setMaxTokensDraft(String(normalized));
+    if (field === "frequencyPenalty") setFrequencyPenaltyDraft(String(normalized));
+    if (field === "presencePenalty") setPresencePenaltyDraft(String(normalized));
     await updateConversationConfig({ [field]: normalized } as Partial<Conversation>);
   };
 
@@ -499,7 +637,7 @@ export function ChatPage({
     <Avatar name="我" color="#63786f" imageUrl={activeConversation?.userAvatarUrl} />
   );
 
-  const hasActiveConversation = Boolean(activeConversation && (character || activeWorldPack));
+  const hasActiveConversation = Boolean(activeConversation);
 
   return (
     <div className={`chat-layout${hideConversationPane ? " chat-hide-conversations" : ""}${hideContextPane ? " chat-hide-context" : ""}`}>
@@ -516,6 +654,16 @@ export function ChatPage({
             </>
           ) : (
             <>
+              <input
+                ref={conversationImportRef}
+                className="hidden-input"
+                type="file"
+                accept=".json,application/json"
+                onChange={importConversation}
+              />
+              <button className="ghost-button" onClick={() => conversationImportRef.current?.click()}>
+                <Import size={16} /> 导入聊天
+              </button>
               <button className="primary-button" onClick={() => setShowCreateModal(true)}>
                 <Plus size={16} /> 新建聊天
               </button>
@@ -575,6 +723,9 @@ export function ChatPage({
                 <button className="ghost-button" onClick={openPromptPreview}>
                   <Eye size={16} /> 上下文
                 </button>
+                <button className="ghost-button" onClick={exportConversation}>
+                  <Download size={16} /> 导出聊天
+                </button>
                 <button className="ghost-button" onClick={regenerate} disabled={sending}>
                   <RefreshCcw size={16} /> 重生成
                 </button>
@@ -606,8 +757,16 @@ export function ChatPage({
                           return (
                             <div className="message-content-stack">
                               {parsed.imageUrl && <img className="message-image" src={parsed.imageUrl} alt={parsed.imageName} />}
-                              {parsed.text && <p>{parsed.text}</p>}
-                              {!parsed.imageUrl && !parsed.text && <p>{message.content}</p>}
+                              {parsed.text && (
+                                message.role === "assistant"
+                                  ? <RichText content={parsed.text} className="message-rich-text" />
+                                  : <p>{parsed.text}</p>
+                              )}
+                              {!parsed.imageUrl && !parsed.text && (
+                                message.role === "assistant"
+                                  ? <RichText content={message.content} className="message-rich-text" />
+                                  : <p>{message.content}</p>
+                              )}
                             </div>
                           );
                         })()
@@ -713,6 +872,99 @@ export function ChatPage({
         </section>
 
         <section>
+          <h3>上下文</h3>
+          <div className="mini-row">
+            <span>摘要压缩</span>
+            <small>{activeContextSettings.enableSummary ? "已启用" : "已关闭"}</small>
+          </div>
+          <label className="toggle-row">
+            <span>启用摘要压缩</span>
+            <input
+              type="checkbox"
+              checked={activeContextSettings.enableSummary}
+              onChange={(event) => void updateContextSettings({ enableSummary: event.target.checked })}
+              disabled={!activeConversation}
+            />
+          </label>
+          <label className="toggle-row">
+            <span>启用长期记忆</span>
+            <input
+              type="checkbox"
+              checked={activeContextSettings.enableMemory}
+              onChange={(event) => void updateContextSettings({ enableMemory: event.target.checked })}
+              disabled={!activeConversation}
+            />
+          </label>
+          <label className="range-line">
+            最大记忆条数
+            <input
+              type="number"
+              min="1"
+              max="12"
+              value={activeContextSettings.maxMemoryItems}
+              onChange={(event) => void updateContextSettings({ maxMemoryItems: Number(event.target.value) || 6 })}
+              disabled={!activeConversation}
+            />
+          </label>
+          <div className="entry-stack compact">
+            <article>
+              <strong>当前摘要</strong>
+              <textarea
+                value={summaryDraft}
+                onChange={(event) => setSummaryDraft(event.target.value)}
+                placeholder="后台会自动维护摘要，你也可以手动调整。"
+                disabled={!activeConversation}
+              />
+              <div className="button-row">
+                <button className="ghost-button" type="button" onClick={() => setSummaryDraft(activeSummary?.long ?? "")} disabled={!activeConversation}>
+                  重置
+                </button>
+                <button className="primary-button" type="button" onClick={() => void updateConversationSummary()} disabled={!activeConversation}>
+                  保存摘要
+                </button>
+              </div>
+            </article>
+          </div>
+        </section>
+
+        <section>
+          <h3>记忆</h3>
+          {activeMemoryItems.length > 0 ? (
+            <div className="entry-stack compact">
+              {activeMemoryItems.map((memoryItem) => (
+                <article key={memoryItem.id} className="memory-item-card">
+                  <div className="mini-row">
+                    <span>{memoryItem.type}</span>
+                    <small>{memoryItem.scope === "global" ? "全局" : "会话"}</small>
+                  </div>
+                  <textarea
+                    value={memoryDrafts[memoryItem.id] ?? memoryItem.content}
+                    onChange={(event) => setMemoryDrafts((current) => ({ ...current, [memoryItem.id]: event.target.value }))}
+                    disabled={!activeConversation}
+                  />
+                  <div className="button-row">
+                    <button className="ghost-button" type="button" onClick={() => void saveMemoryItem(memoryItem)} disabled={!activeConversation}>
+                      保存
+                    </button>
+                    <button className="ghost-button" type="button" onClick={() => void toggleMemoryItem(memoryItem, { pinned: !memoryItem.pinned })} disabled={!activeConversation}>
+                      {memoryItem.pinned ? "取消置顶" : "置顶"}
+                    </button>
+                    <button className="ghost-button" type="button" onClick={() => void toggleMemoryItem(memoryItem, { disabled: !memoryItem.disabled })} disabled={!activeConversation}>
+                      {memoryItem.disabled ? "启用" : "禁用"}
+                    </button>
+                    <button className="danger-button" type="button" onClick={() => void deleteMemoryItem(memoryItem)} disabled={!activeConversation}>
+                      删除
+                    </button>
+                  </div>
+                </article>
+              ))}
+            </div>
+          ) : (
+            <div className="empty-inline">当前还没有长期记忆。</div>
+          )}
+        </section>
+
+        <section>
           <h3>外观</h3>
           <div className="chat-appearance-preview">
             <div className="chat-appearance-avatar">
@@ -779,6 +1031,42 @@ export function ChatPage({
             >
               清除背景
             </button>
+          </div>
+        </section>
+
+        <section>
+          <h3>聊天提示词</h3>
+          <div className="entry-stack compact">
+            <label>
+              前置词
+              <textarea
+                className="prompt-textarea"
+                value={promptPrefixDraft}
+                onChange={(event) => setPromptPrefixDraft(event.target.value)}
+                onBlur={() => void updateConversationConfig({ promptPrefix: promptPrefixDraft })}
+                disabled={!activeConversation}
+              />
+            </label>
+            <label>
+              提示词
+              <textarea
+                className="prompt-textarea prompt-textarea-main"
+                value={promptNotesDraft}
+                onChange={(event) => setPromptNotesDraft(event.target.value)}
+                onBlur={() => void updateConversationConfig({ promptNotes: promptNotesDraft })}
+                disabled={!activeConversation}
+              />
+            </label>
+            <label>
+              后置词
+              <textarea
+                className="prompt-textarea"
+                value={promptSuffixDraft}
+                onChange={(event) => setPromptSuffixDraft(event.target.value)}
+                onBlur={() => void updateConversationConfig({ promptSuffix: promptSuffixDraft })}
+                disabled={!activeConversation}
+              />
+            </label>
           </div>
         </section>
 
@@ -973,6 +1261,80 @@ export function ChatPage({
               />
             </div>
           </label>
+          <label className="range-line">
+            <div className="range-head">
+              <span>Frequency Penalty</span>
+              <strong>{effectiveFrequencyPenalty.toFixed(2)}</strong>
+            </div>
+            <div className="range-control">
+              <input
+                type="range"
+                min="-2"
+                max="2"
+                step="0.01"
+                value={effectiveFrequencyPenalty}
+                onChange={(event) => {
+                  const value = Number(event.target.value);
+                  setFrequencyPenaltyDraft(String(value));
+                  void updateConversationConfig({ frequencyPenalty: value });
+                }}
+                disabled={!activeConversation}
+              />
+              <input
+                type="number"
+                min="-2"
+                max="2"
+                step="0.01"
+                value={frequencyPenaltyDraft}
+                onChange={(event) => setFrequencyPenaltyDraft(event.target.value)}
+                onBlur={() => void persistNumericConfig("frequencyPenalty", frequencyPenaltyDraft, -2, 2, effectiveFrequencyPenalty)}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter") {
+                    event.preventDefault();
+                    void persistNumericConfig("frequencyPenalty", frequencyPenaltyDraft, -2, 2, effectiveFrequencyPenalty);
+                  }
+                }}
+                disabled={!activeConversation}
+              />
+            </div>
+          </label>
+          <label className="range-line">
+            <div className="range-head">
+              <span>Presence Penalty</span>
+              <strong>{effectivePresencePenalty.toFixed(2)}</strong>
+            </div>
+            <div className="range-control">
+              <input
+                type="range"
+                min="-2"
+                max="2"
+                step="0.01"
+                value={effectivePresencePenalty}
+                onChange={(event) => {
+                  const value = Number(event.target.value);
+                  setPresencePenaltyDraft(String(value));
+                  void updateConversationConfig({ presencePenalty: value });
+                }}
+                disabled={!activeConversation}
+              />
+              <input
+                type="number"
+                min="-2"
+                max="2"
+                step="0.01"
+                value={presencePenaltyDraft}
+                onChange={(event) => setPresencePenaltyDraft(event.target.value)}
+                onBlur={() => void persistNumericConfig("presencePenalty", presencePenaltyDraft, -2, 2, effectivePresencePenalty)}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter") {
+                    event.preventDefault();
+                    void persistNumericConfig("presencePenalty", presencePenaltyDraft, -2, 2, effectivePresencePenalty);
+                  }
+                }}
+                disabled={!activeConversation}
+              />
+            </div>
+          </label>
         </section>
       </aside>
 
@@ -1079,6 +1441,18 @@ export function ChatPage({
             </div>
 
             <div className="prompt-section">
+              <h3>预算</h3>
+              <article>
+                <strong>上下文预算</strong>
+                <span>{`${promptPreview.budget.usedInputTokens} / ${promptPreview.budget.targetInputBudget} tokens`}</span>
+                <div className="context-budget-bar" aria-hidden="true">
+                  <div className="context-budget-fill" style={{ width: `${promptBudgetRatio}%` }} />
+                </div>
+                <p>{`估算窗口 ${promptPreview.budget.contextWindowEstimate}，预留输出 ${promptPreview.budget.reservedOutputBudget}，裁掉历史 ${promptPreview.droppedMessageCount} 条。`}</p>
+              </article>
+            </div>
+
+            <div className="prompt-section">
               <h3>命中设定</h3>
               {promptPreview.activeEntries.length > 0 ? (
                 promptPreview.activeEntries.map((entry) => (
@@ -1090,6 +1464,34 @@ export function ChatPage({
                 ))
               ) : (
                 <div className="empty-inline">当前没有命中设定条目。</div>
+              )}
+            </div>
+
+            <div className="prompt-section">
+              <h3>注入记忆</h3>
+              {promptPreview.memoryItemsUsed.length > 0 ? (
+                promptPreview.memoryItemsUsed.map((item) => (
+                  <article key={item.id}>
+                    <strong>{item.type}</strong>
+                    <span>{item.scope === "global" ? "全局记忆" : "会话记忆"}</span>
+                    <p>{item.content}</p>
+                  </article>
+                ))
+              ) : (
+                <div className="empty-inline">当前没有注入长期记忆。</div>
+              )}
+            </div>
+
+            <div className="prompt-section">
+              <h3>会话摘要</h3>
+              {promptPreview.summary?.long ? (
+                <article>
+                  <strong>{promptPreview.summary.short || "自动摘要"}</strong>
+                  <span>{promptPreview.summary.updatedAt ? formatTime(promptPreview.summary.updatedAt) : "未记录时间"}</span>
+                  <p>{promptPreview.summary.long}</p>
+                </article>
+              ) : (
+                <div className="empty-inline">当前没有会话摘要。</div>
               )}
             </div>
 

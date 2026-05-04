@@ -3,6 +3,8 @@ import type {
   BootstrapData,
   Character,
   Conversation,
+  ConversationContextSettings,
+  ConversationMemoryItem,
   ExploreDetailResponse,
   ExploreImportResponse,
   ExploreSearchResponse,
@@ -94,7 +96,9 @@ export const api = {
         model: payload.preset?.model,
         temperature: payload.preset?.temperature,
         topP: payload.preset?.topP,
-        maxTokens: payload.preset?.maxTokens
+        maxTokens: payload.preset?.maxTokens,
+        frequencyPenalty: payload.preset?.frequencyPenalty,
+        presencePenalty: payload.preset?.presencePenalty
       })
     }),
   updateConversation: (conversationId: string, payload: Partial<Conversation>) =>
@@ -106,8 +110,12 @@ export const api = {
     request<{ ok: boolean; deletedId: string }>(`/api/conversations/${conversationId}`, {
       method: "DELETE"
     }),
+  exportConversation: (conversationId: string, filename: string) =>
+    downloadJson(`/api/conversations/${conversationId}/export`, filename),
   previewPrompt: (conversationId: string) =>
     request<PromptPreview>(`/api/conversations/${conversationId}/prompt`),
+  fetchConversationContext: (conversationId: string) =>
+    request<PromptPreview & { conversation: Conversation }>(`/api/conversations/${conversationId}/context`),
   editMessage: (conversationId: string, messageId: string, content: string) =>
     request<Conversation>(`/api/conversations/${conversationId}/messages/${messageId}`, {
       method: "PATCH",
@@ -120,6 +128,15 @@ export const api = {
   regenerate: (conversationId: string) =>
     request<{ conversation: Conversation }>(`/api/conversations/${conversationId}/regenerate`, {
       method: "POST"
+    }),
+  updateConversationMemory: (conversationId: string, memoryId: string, payload: Partial<ConversationMemoryItem>) =>
+    request<Conversation>(`/api/conversations/${conversationId}/memory/${memoryId}`, {
+      method: "PATCH",
+      body: JSON.stringify(payload)
+    }),
+  deleteConversationMemory: (conversationId: string, memoryId: string) =>
+    request<Conversation>(`/api/conversations/${conversationId}/memory/${memoryId}`, {
+      method: "DELETE"
     }),
   saveCharacter: (character: Character) =>
     request<Character>(`/api/characters/${character.id}`, {
@@ -193,6 +210,16 @@ export const api = {
       throw new Error(payload.error ?? "Import failed.");
     }
     return response.json() as Promise<{ ok: boolean; backupPath: string; counts: Record<string, number> }>;
+  },
+  importConversation: async (file: File) => {
+    const body = new FormData();
+    body.append("file", file);
+    const response = await fetch("/api/import/conversation", { method: "POST", body });
+    if (!response.ok) {
+      const payload = await response.json().catch(() => ({}));
+      throw new Error(payload.error ?? "Import failed.");
+    }
+    return response.json() as Promise<Conversation>;
   },
   createWorldPack: (worldPack: Partial<WorldPack>) =>
     request<WorldPack>("/api/worldpacks", {

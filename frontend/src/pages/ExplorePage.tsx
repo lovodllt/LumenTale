@@ -2,7 +2,9 @@ import { FormEvent, useEffect, useMemo, useRef, useState } from "react";
 import { Download, ExternalLink, Eye, Filter, Search, Sparkles, Tag, X } from "lucide-react";
 import { api } from "../lib/api";
 import type { Character, ExploreDetailResponse, ExploreItem, Worldbook } from "../lib/types";
+import { useAutoDismissMessage } from "../lib/useAutoDismissMessage";
 import { EmptyState } from "../components/Shell";
+import { RichText } from "../components/RichText";
 
 type ExplorePageProps = {
   onCharacterUpdate: (character: Character) => void;
@@ -10,19 +12,36 @@ type ExplorePageProps = {
   onRefresh: () => Promise<void>;
 };
 
-const sources = [
-  { id: "all", label: "全部来源" },
-  { id: "github-st-presets", label: "ST Presets 角色卡" },
-  { id: "github-st-worldbooks", label: "ST Presets 世界书" },
-  { id: "github-teknium", label: "Teknium 角色卡" },
-  { id: "chub", label: "Chub" },
-  { id: "char_tavern", label: "Character Tavern" },
-  { id: "janitorai", label: "JanitorAI" },
-  { id: "risuai", label: "RisuAI" },
-  { id: "booru", label: "Booru" },
-  { id: "webring", label: "Webring" },
-  { id: "generic", label: "Generic" }
-];
+const defaultSourceOption = { id: "all", label: "全部来源" };
+const buildPageItems = (page: number, pages: number) => {
+  if (pages <= 7) {
+    return Array.from({ length: pages }, (_value, index) => index + 1);
+  }
+
+  const values = new Set([1, pages, page - 1, page, page + 1]);
+  if (page <= 3) {
+    values.add(2);
+    values.add(3);
+    values.add(4);
+  }
+  if (page >= pages - 2) {
+    values.add(pages - 1);
+    values.add(pages - 2);
+    values.add(pages - 3);
+  }
+
+  const sorted = [...values].filter((value) => value >= 1 && value <= pages).sort((left, right) => left - right);
+  const result: Array<number | "ellipsis"> = [];
+  for (let index = 0; index < sorted.length; index += 1) {
+    const current = sorted[index];
+    const previous = sorted[index - 1];
+    if (index > 0 && current - previous > 1) {
+      result.push("ellipsis");
+    }
+    result.push(current);
+  }
+  return result;
+};
 
 const buildFallbackDetail = (item: ExploreItem): ExploreDetailResponse => ({
   item,
@@ -41,17 +60,21 @@ const buildLocalizedDetailFromItem = (item: ExploreItem, base?: ExploreDetailRes
         ...base,
         item: {
           ...base.item,
-          name: item.name,
-          description: item.description,
+          name: base.item.name || item.name,
+          description: base.detail.description || item.description,
           originalDescription: base.item.originalDescription ?? item.originalDescription
         }
       }
     : buildFallbackDetail(item);
 
+const sanitizeExploreDescription = (value?: string) =>
+  (value ?? "")
+    .replace(/^\s*(?:[#>*\-\s]*)?(?:字符表模板|字符模板)\s*\n+/u, "")
+    .trim();
+
 export function ExplorePage({ onCharacterUpdate, onWorldbookUpdate, onRefresh }: ExplorePageProps) {
   const [query, setQuery] = useState("");
   const [source, setSource] = useState("all");
-  const [includeAdult, setIncludeAdult] = useState(false);
   const [items, setItems] = useState<ExploreItem[]>([]);
   const [selected, setSelected] = useState<ExploreDetailResponse | null>(null);
   const [configured, setConfigured] = useState(true);
@@ -60,13 +83,16 @@ export function ExplorePage({ onCharacterUpdate, onWorldbookUpdate, onRefresh }:
   const [detailOpen, setDetailOpen] = useState(false);
   const [detailImageSrc, setDetailImageSrc] = useState("");
   const [importingId, setImportingId] = useState("");
-  const [notice, setNotice] = useState("");
+  const [notice, setNotice] = useAutoDismissMessage();
   const [page, setPage] = useState(1);
   const [pages, setPages] = useState(1);
   const [availableTags, setAvailableTags] = useState<string[]>([]);
+  const [availableSources, setAvailableSources] = useState<Array<{ id: string; label: string }>>([]);
   const [selectedTags, setSelectedTags] = useState<string[]>([]);
+  const [tagMode, setTagMode] = useState<"whitelist" | "blacklist">("whitelist");
   const [tagInput, setTagInput] = useState("");
-  const [translateOnImport, setTranslateOnImport] = useState(false);
+  const [pageInput, setPageInput] = useState("1");
+  const [brokenThumbs, setBrokenThumbs] = useState<Record<string, true>>({});
   const detailCacheRef = useRef(new Map<string, ExploreDetailResponse>());
   const detailRequestRef = useRef(0);
   const imageLoadRef = useRef(0);
@@ -84,23 +110,35 @@ export function ExplorePage({ onCharacterUpdate, onWorldbookUpdate, onRefresh }:
         .slice(0, 10),
     [availableTags, selectedTags, tagInput]
   );
+  const sourceOptions = useMemo(
+    () => [defaultSourceOption, ...availableSources.filter((item) => item.id !== "all")],
+    [availableSources]
+  );
+  const pageItems = useMemo(() => buildPageItems(page, pages), [page, pages]);
+  const detailDescription = sanitizeExploreDescription(selected?.detail.description || selected?.item.description);
 
   const search = async (nextPage = 1) => {
     setLoading(true);
     setNotice("");
     try {
+      const tagParams = tagMode === "whitelist" ? selectedTags : [];
       const result = await api.searchExplore({
         q: query,
         source,
-        includeAdult,
         page: nextPage,
         perPage: 24,
-        tags: selectedTags
+        tags: tagParams
       });
       setConfigured(result.sourceConfigured ?? result.configured);
-      setItems(result.items);
+      setItems(
+        tagMode === "blacklist"
+          ? result.items.filter((item) => !selectedTags.some((tag) => item.tags.includes(tag)))
+          : result.items
+      );
       setAvailableTags(result.availableTags ?? []);
+      setAvailableSources(result.availableSources ?? []);
       setPage(result.page);
+      setPageInput(String(result.page));
       setPages(Math.max(1, result.pages));
       setSelected(null);
       setDetailOpen(false);
@@ -108,6 +146,7 @@ export function ExplorePage({ onCharacterUpdate, onWorldbookUpdate, onRefresh }:
     } catch (error) {
       setNotice(error instanceof Error ? error.message : "探索搜索失败");
       setItems([]);
+      setPageInput("1");
       setSelected(null);
       setDetailOpen(false);
       setDetailImageSrc("");
@@ -118,7 +157,7 @@ export function ExplorePage({ onCharacterUpdate, onWorldbookUpdate, onRefresh }:
 
   useEffect(() => {
     void search(1);
-  }, [includeAdult, source, selectedTags.join("||")]);
+  }, [source, selectedTags.join("||"), tagMode]);
 
   useEffect(() => {
     if (!selectedItem) {
@@ -161,6 +200,12 @@ export function ExplorePage({ onCharacterUpdate, onWorldbookUpdate, onRefresh }:
     setSelectedTags((current) => current.filter((tag) => tag !== value));
   };
 
+  const jumpToPage = async () => {
+    const parsed = Number(pageInput);
+    if (!Number.isFinite(parsed)) return;
+    await search(Math.min(Math.max(1, Math.floor(parsed)), pages));
+  };
+
   const closeDetail = () => {
     detailRequestRef.current += 1;
     imageLoadRef.current += 1;
@@ -187,6 +232,20 @@ export function ExplorePage({ onCharacterUpdate, onWorldbookUpdate, onRefresh }:
       const detail = await api.fetchExploreItem(item.source, item.id);
       detailCacheRef.current.set(key, detail);
       if (detailRequestRef.current === requestId) {
+        setItems((current) =>
+          current.map((entry) =>
+            `${entry.source}:${entry.id}` === key
+              ? {
+                  ...entry,
+                  name: detail.item.name || entry.name,
+                  description: detail.detail.description || entry.description,
+                  originalDescription: detail.detail.originalDescription || entry.originalDescription,
+                  tags: detail.item.tags,
+                  adult: detail.item.adult
+                }
+              : entry
+          )
+        );
         setSelected(buildLocalizedDetailFromItem(item, detail));
       }
     } catch (error) {
@@ -207,7 +266,7 @@ export function ExplorePage({ onCharacterUpdate, onWorldbookUpdate, onRefresh }:
     setNotice("");
     try {
       const result = await api.importExploreItem(selectedItem.source, selectedItem.id, {
-        translate: translateOnImport && selectedItem.type === "character"
+        translate: false
       });
       if (result.type === "character") {
         onCharacterUpdate(result.item);
@@ -234,7 +293,7 @@ export function ExplorePage({ onCharacterUpdate, onWorldbookUpdate, onRefresh }:
         <div className="section-head">
           <div>
             <h2>探索</h2>
-            <p>浏览精选外部索引，预览后再导入到本地资料库。</p>
+            <p>只读公共内容库。条目由应用内置缓存提供，你可以把它们导入到自己的角色卡或世界书中。</p>
           </div>
         </div>
 
@@ -247,14 +306,6 @@ export function ExplorePage({ onCharacterUpdate, onWorldbookUpdate, onRefresh }:
               placeholder="搜索角色、作者或标签..."
             />
           </label>
-          <label className="explore-adult-toggle">
-            <input
-              type="checkbox"
-              checked={includeAdult}
-              onChange={(event) => setIncludeAdult(event.target.checked)}
-            />
-            <span>显示 18+</span>
-          </label>
           <button className="primary-button" type="submit" disabled={loading}>
             {loading ? "搜索中" : "搜索"}
           </button>
@@ -266,7 +317,7 @@ export function ExplorePage({ onCharacterUpdate, onWorldbookUpdate, onRefresh }:
             来源
           </span>
           <div className="explore-pill-row">
-            {sources.map((item) => (
+            {sourceOptions.map((item) => (
               <button
                 key={item.id}
                 className={`filter-pill ${source === item.id ? "active" : ""}`}
@@ -283,8 +334,16 @@ export function ExplorePage({ onCharacterUpdate, onWorldbookUpdate, onRefresh }:
           <div className="explore-filter-header">
             <span className="explore-filter-label">
               <Tag size={15} />
-              标签
+              标签白名单
             </span>
+            <div className="tag-mode-switch">
+              <button className={tagMode === "whitelist" ? "active filter-pill" : "filter-pill"} type="button" onClick={() => setTagMode("whitelist")}>
+                白名单
+              </button>
+              <button className={tagMode === "blacklist" ? "active filter-pill" : "filter-pill"} type="button" onClick={() => setTagMode("blacklist")}>
+                黑名单
+              </button>
+            </div>
           </div>
           <div className="explore-tagbox">
             <label className="global-search">
@@ -329,7 +388,7 @@ export function ExplorePage({ onCharacterUpdate, onWorldbookUpdate, onRefresh }:
 
         {!configured && (
           <div className="empty-inline">
-            当前没有可用的探索来源。你可以配置 `LUMENTALE_EXPLORE_BASE_URL`，或者检查内置 GitHub 源是否可访问。
+            当前没有可用的本地探索缓存。请在后端公共探索目录中补充内容。
           </div>
         )}
         {notice && <div className="inline-notice">{notice}</div>}
@@ -338,6 +397,7 @@ export function ExplorePage({ onCharacterUpdate, onWorldbookUpdate, onRefresh }:
           {items.map((item) => {
             const key = `${item.source}:${item.id}`;
             const imported = item.imported || importedIds.has(key);
+            const thumbBroken = Boolean(brokenThumbs[key]);
             return (
               <button
                 key={key}
@@ -348,25 +408,24 @@ export function ExplorePage({ onCharacterUpdate, onWorldbookUpdate, onRefresh }:
                 type="button"
               >
                 <div className="explore-thumb">
-                  {item.thumbnailUrl ? (
-                    <img src={item.thumbnailUrl} alt="" loading="lazy" decoding="async" />
+                  {item.thumbnailUrl && !thumbBroken ? (
+                    <img
+                      src={item.thumbnailUrl}
+                      alt=""
+                      loading="lazy"
+                      decoding="async"
+                      onError={() => setBrokenThumbs((current) => ({ ...current, [key]: true }))}
+                    />
                   ) : (
                     <Sparkles size={24} />
                   )}
                 </div>
                 <div className="explore-card-body">
-                  <strong>{item.name}</strong>
-                  <span>{item.author || item.sourceLabel || item.source}</span>
-                  <p>{item.description || "这个条目没有公开简介。"}</p>
-                  <div className="meta-tags">
-                    <span>{item.type === "worldbook" ? "世界书" : "角色卡"}</span>
-                    {!item.thumbnailUrl && <span>无图</span>}
-                    {item.adult && <span>18+</span>}
-                    {imported && <span>已导入</span>}
-                    {item.tags.slice(0, 3).map((tag) => (
-                      <span key={tag}>{tag}</span>
-                    ))}
+                  <strong>{item.cardName || item.name}</strong>
+                  <div className="explore-card-summary">
+                    <p>{item.cardSummary || "这个条目没有公开简介。"}</p>
                   </div>
+                  {imported && <div className="meta-tags"><span>已导入</span></div>}
                 </div>
               </button>
             );
@@ -384,9 +443,44 @@ export function ExplorePage({ onCharacterUpdate, onWorldbookUpdate, onRefresh }:
             >
               上一页
             </button>
-            <span>
-              {page} / {pages}
-            </span>
+            <div className="explore-page-numbers">
+              {pageItems.map((item, index) =>
+                item === "ellipsis" ? (
+                  <span key={`ellipsis-${index}`} className="explore-page-ellipsis">
+                    ...
+                  </span>
+                ) : (
+                  <button
+                    key={item}
+                    className={`ghost-button ${item === page ? "active" : ""}`}
+                    onClick={() => search(item)}
+                    disabled={loading || item === page}
+                    type="button"
+                  >
+                    {item}
+                  </button>
+                )
+              )}
+            </div>
+            <label className="explore-page-jump">
+              <span>
+                {page} / {pages}
+              </span>
+              <input
+                value={pageInput}
+                onChange={(event) => setPageInput(event.target.value.replace(/[^\d]/g, ""))}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter") {
+                    event.preventDefault();
+                    void jumpToPage();
+                  }
+                }}
+                placeholder="页码"
+              />
+              <button className="ghost-button" onClick={() => void jumpToPage()} disabled={loading} type="button">
+                跳转
+              </button>
+            </label>
             <button className="ghost-button" onClick={() => search(page + 1)} disabled={page >= pages || loading}>
               下一页
             </button>
@@ -420,13 +514,15 @@ export function ExplorePage({ onCharacterUpdate, onWorldbookUpdate, onRefresh }:
                   )}
                 </div>
 
-                <div className="meta-tags explore-detail-tags">
-                  {selected.item.tags.map((tag) => (
-                    <span key={tag}>{tag}</span>
-                  ))}
-                  {selected.item.adult && <span>18+</span>}
-                  {!selected.item.thumbnailUrl && <span>无图</span>}
-                  {selected.item.imported && <span>已导入</span>}
+                <div className="tag-editor-card explore-detail-tag-editor">
+                  <div className="meta-tags explore-detail-tags compact">
+                    {selected.item.tags.map((tag) => (
+                      <span key={tag} className="tag-pill-static">{tag}</span>
+                    ))}
+                    {selected.item.adult && <span className="tag-pill-static">18+</span>}
+                    {!selected.item.thumbnailUrl && <span className="tag-pill-static">无图</span>}
+                    {selected.item.imported && <span className="tag-pill-static">已导入</span>}
+                  </div>
                 </div>
 
                 <div className="button-row explore-detail-actions">
@@ -453,58 +549,23 @@ export function ExplorePage({ onCharacterUpdate, onWorldbookUpdate, onRefresh }:
                   </a>
                 </div>
 
-                {selected.item.type === "character" && (
-                  <label className="explore-import-translate">
-                    <input
-                      type="checkbox"
-                      checked={translateOnImport}
-                      onChange={(event) => setTranslateOnImport(event.target.checked)}
-                    />
-                    <span>导入时使用当前预设翻译名称与简介</span>
-                  </label>
-                )}
               </aside>
 
               <div className="explore-detail-content">
                 {detailLoading && <div className="loading-panel explore-detail-loading">正在拉取完整详情…</div>}
 
-                {selected.item.description && (
-                  <section className="prompt-section">
-                    <h3>简介</h3>
-                    <p className="explore-summary">{selected.item.description}</p>
+                {detailDescription && (
+                  <section className="prompt-section explore-detail-block explore-detail-copy">
+                    <RichText content={detailDescription} className="explore-summary rich-copy" />
                   </section>
                 )}
 
-                <section className="prompt-section">
-                  <h3>基本信息</h3>
-                  <div className="explore-info-grid">
-                    <article>
-                      <span>类型</span>
-                      <strong>{selected.item.type === "worldbook" ? "世界书" : "角色卡"}</strong>
-                    </article>
-                    <article>
-                      <span>来源</span>
-                      <strong>{selected.item.sourceLabel || selected.item.source}</strong>
-                    </article>
-                    <article>
-                      <span>整理者</span>
-                      <strong>{selected.item.author || "未标注"}</strong>
-                    </article>
-                    <article>
-                      <span>状态</span>
-                      <strong>
-                        {selected.item.imported ? "已导入" : "未导入"}
-                        {selected.item.adult ? " / 18+" : ""}
-                      </strong>
-                    </article>
-                  </div>
-                </section>
-
-                <section className="prompt-section">
-                  <h3>来源信息</h3>
-                  <p className="explore-source-link">{selected.item.sourceUrl}</p>
-                  {selected.item.license && <p>{selected.item.license}</p>}
-                </section>
+                {selected.item.type === "character" && selected.detail.firstMessage && (
+                  <section className="prompt-section explore-detail-block">
+                    <h3>开场白</h3>
+                    <RichText content={selected.detail.firstMessage} className="explore-summary rich-copy explore-opening-preview" />
+                  </section>
+                )}
               </div>
             </div>
           </section>

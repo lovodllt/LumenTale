@@ -104,7 +104,7 @@ export function MyPage({ characters, worldbooks: _worldbooks, worldPacks, conver
             <div>
               <Database size={18} />
               <span>数据目录</span>
-              <strong>backend/data</strong>
+              <strong>用户私有目录</strong>
             </div>
             <div>
               <Sparkles size={18} />
