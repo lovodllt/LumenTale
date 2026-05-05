@@ -183,25 +183,11 @@ export default function App() {
           />
           <Route
             path="/library"
-            element={
-              <LibraryPage
-                characters={data.characters}
-                conversations={data.conversations}
-                worldPacks={data.worldPacks}
-                onRefresh={refresh}
-              />
-            }
+            element={<Navigate to="/explore" replace />}
           />
           <Route
             path="/library/:itemType/:itemId"
-            element={
-              <LibraryPage
-                characters={data.characters}
-                conversations={data.conversations}
-                worldPacks={data.worldPacks}
-                onRefresh={refresh}
-              />
-            }
+            element={<Navigate to="/explore" replace />}
           />
           <Route
             path="/chat"
