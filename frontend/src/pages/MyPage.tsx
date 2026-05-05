@@ -33,7 +33,7 @@ export function MyPage({ characters, worldbooks: _worldbooks, worldPacks, conver
           <p>你的角色卡、世界、对话存档和已上传图片都会保存在本机。聊天页里上传的头像、背景和插图也会留在本地，方便重复使用。</p>
         </div>
         <div className="hero-actions">
-          <Link className="primary-button" to={recent[0] ? `/chat/${recent[0].id}` : "/library"}>
+          <Link className="primary-button" to={recent[0] ? `/chat/${recent[0].id}` : "/explore"}>
             <Play size={16} /> 继续游玩
           </Link>
           <Link className="ghost-button" to="/settings">

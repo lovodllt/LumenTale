@@ -14,7 +14,6 @@ import type {
 import { Shell } from "./components/Shell";
 import { MyPage } from "./pages/MyPage";
 import { ChatPage } from "./pages/ChatPage";
-import { LibraryPage } from "./pages/LibraryPage";
 import { CharactersPage } from "./pages/CharactersPage";
 import { WorldbooksPage } from "./pages/WorldbooksPage";
 import { WorldPacksPage } from "./pages/WorldPacksPage";
@@ -82,7 +81,6 @@ export default function App() {
   const currentTitle = useMemo(() => {
     if (location.pathname.startsWith("/me")) return "我的";
     if (location.pathname.startsWith("/explore")) return "探索";
-    if (location.pathname.startsWith("/library")) return "资料库";
     if (location.pathname.startsWith("/characters")) return "角色卡";
     if (location.pathname.startsWith("/worldpacks")) return "世界包";
     if (location.pathname.startsWith("/worldbooks")) return "设定库";
@@ -180,14 +178,6 @@ export default function App() {
                 onRefresh={refresh}
               />
             }
-          />
-          <Route
-            path="/library"
-            element={<Navigate to="/explore" replace />}
-          />
-          <Route
-            path="/library/:itemType/:itemId"
-            element={<Navigate to="/explore" replace />}
           />
           <Route
             path="/chat"
