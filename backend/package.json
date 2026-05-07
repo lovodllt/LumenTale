@@ -8,13 +8,9 @@
     "start": "node src/server.js",
     "test": "node --test test/*.test.js",
     "charavault:test": "node src/charavault-test-cli.js",
-    "migrate:explore-library": "node src/migrate-explore-library.js",
-    "rewrite:explore-descriptions": "node src/rewrite-explore-descriptions.js",
     "import:lucid:explore": "node src/import-lucid-to-explore.js",
     "build:explore-cache": "node src/build-explore-cache.js",
-    "localize:explore-cache": "node src/localize-explore-cache.js",
-    "localize:explore-cache:full": "EXPLORE_LOCALIZE_MODE=full node src/localize-explore-cache.js",
-    "refresh:explore-cache": "npm run build:explore-cache && npm run localize:explore-cache"
+    "refresh:explore-cache": "npm run build:explore-cache"
   },
   "dependencies": {
     "cors": "^2.8.5",

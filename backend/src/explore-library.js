@@ -3,7 +3,14 @@ import crypto from "node:crypto";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { normalizeTags } from "./importers.js";
-import { buildExploreCardName, condenseRenderableDescription, extractBackgroundSummary } from "./explore.js";
+import {
+  buildCardDisplayFields,
+  buildExploreCardName,
+  condenseRenderableDescription,
+  extractBackgroundSummary,
+  normalizeExploreBaseUrl,
+  normalizeExploreSourceUrl
+} from "./explore-catalog.js";
 
 export const exploreLibraryVersion = 2;
 export const exploreLibraryIndexFile = "index.json";
@@ -119,11 +126,7 @@ export const getExploreArtifactStem = (source, id) => {
   return `${titleStem}__${shortId}`;
 };
 
-export const normalizeExploreSourceUrl = (value = "") =>
-  String(value ?? "")
-    .trim()
-    .replace("https://raw.githubusercontent.com/prolix-oc/ST-Presets/HEAD/", "https://github.com/prolix-oc/ST-Presets/blob/main/")
-    .replace("https://raw.githubusercontent.com/prolix-oc/ST-Presets/main/", "https://github.com/prolix-oc/ST-Presets/blob/main/");
+export { normalizeExploreBaseUrl, normalizeExploreSourceUrl };
 
 export const normalizeExploreCardFileName = (source, id) =>
   `${getExploreArtifactStem(source, id)}.json`;
@@ -629,6 +632,14 @@ export const buildExploreCardRecord = ({
   });
   const uid = buildExploreUid(source, id);
   const imageUrl = buildExploreImageUrl(source, id);
+  const displayFields = buildCardDisplayFields({
+    name,
+    cardName: name,
+    description: normalizedDescription,
+    originalDescription,
+    type,
+    summaryLimit: 92
+  });
 
   return {
     version: exploreLibraryVersion,
@@ -637,12 +648,12 @@ export const buildExploreCardRecord = ({
     source,
     type,
     sourceLabel,
-    name: String(name ?? "").trim() || "未命名条目",
-    cardName: buildExploreCardName(name),
+    name: displayFields.name,
+    cardName: displayFields.cardName,
     author: String(author ?? "").trim(),
     description: normalizedDescription,
     originalDescription: normalizeExploreMarkdown(originalDescription || description),
-    cardSummary: extractBackgroundSummary(normalizedDescription, 92),
+    cardSummary: displayFields.cardSummary || extractBackgroundSummary(normalizedDescription, 92),
     firstMessage: String(firstMessage ?? "").trim(),
     personality: String(personality ?? "").trim(),
     scenario: String(scenario ?? "").trim(),
@@ -658,13 +669,19 @@ export const buildExploreCardRecord = ({
 };
 
 export const buildExploreIndexEntry = (card) => ({
+  ...buildCardDisplayFields({
+    name: card.name,
+    cardName: card.cardName,
+    description: card.description,
+    originalDescription: card.originalDescription,
+    type: card.type,
+    summaryLimit: 92
+  }),
   uid: card.uid || buildExploreUid(card.source, card.id),
   source: card.source,
   id: card.id,
   type: card.type,
   sourceLabel: card.sourceLabel,
-  name: card.name,
-  cardName: card.cardName || buildExploreCardName(card.name),
   author: card.author,
   description: card.description,
   originalDescription: card.originalDescription,
@@ -680,6 +697,5 @@ export const buildExploreIndexEntry = (card) => ({
   imported: card.imported === true,
   cardFile: `${exploreLibraryCardsDir}/${normalizeExploreCardFileName(card.source, card.id)}`,
   imageFile: `${exploreLibraryImagesDir}/${normalizeExploreImageFileName(card.source, card.id)}`,
-  originalFile: `${exploreLibraryOriginalsDir}/${normalizeExploreOriginalFileName(card.source, card.id)}`,
-  thumbFile: `${exploreLibraryThumbsDir}/${normalizeExploreThumbFileName(card.source, card.id)}`
+  originalFile: `${exploreLibraryOriginalsDir}/${normalizeExploreOriginalFileName(card.source, card.id)}`
 });

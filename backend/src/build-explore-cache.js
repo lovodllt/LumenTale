@@ -16,7 +16,7 @@ const rootDir = path.resolve(__dirname, "..");
 const dataDir = path.join(rootDir, "data", "explore-cache");
 const thumbDir = path.join(dataDir, "thumbs");
 const fullDir = path.join(dataDir, "full");
-const manifestPath = path.join(dataDir, "manifest.json");
+const indexPath = path.join(dataDir, "index.json");
 const characterSources = builtinExploreSources.filter((source) => source.type === "character");
 
 const normalizeExploreImageVariant = (value) => (value === "full" ? "full" : "thumb");
@@ -123,7 +123,7 @@ const collectCandidates = async () => {
 
 const readExistingManifest = async () => {
   try {
-    const raw = await fs.readFile(manifestPath, "utf8");
+    const raw = await fs.readFile(indexPath, "utf8");
     const parsed = JSON.parse(raw);
     return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
   } catch {
@@ -263,11 +263,11 @@ const main = async () => {
   });
 
   const successfulManifestEntries = successfulEntries.sort((left, right) => left.name.localeCompare(right.name, "zh-Hans-CN"));
-  await fs.writeFile(manifestPath, `${JSON.stringify(buildManifest(successfulManifestEntries), null, 2)}\n`, "utf8");
+  await fs.writeFile(indexPath, `${JSON.stringify(buildManifest(successfulManifestEntries), null, 2)}\n`, "utf8");
   await cleanupImageDirectory(thumbDir, keepThumbFiles);
   await cleanupImageDirectory(fullDir, keepFullFiles);
 
-  console.log(`Wrote manifest to ${manifestPath}`);
+  console.log(`Wrote index to ${indexPath}`);
   console.log(`Thumbnail cache: ${thumbDir}`);
   console.log(`Full preview cache: ${fullDir}`);
   console.log(`Final manifest entries: ${successfulManifestEntries.length}`);

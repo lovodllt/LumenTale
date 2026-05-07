@@ -1,4 +1,13 @@
-import { inferDescriptiveTags, normalizeTags, suggestCharacterTags } from "./importers.js";
+import { inferDescriptiveTags, normalizeTags, parsePngCharacterCard, suggestCharacterTags } from "./importers.js";
+import {
+  buildExploreCardName,
+  buildSourceInfo,
+  collectImportedSourceUrls,
+  condenseRenderableDescription,
+  extractBackgroundSummary,
+  hasCjkText,
+  normalizeExploreBaseUrl
+} from "./explore-catalog.js";
 
 const adultPatterns = [/18\+|adult|nsfw|spicy|mature|explicit|sexual/i];
 
@@ -11,6 +20,7 @@ const localizedLabels = new Map([
   ["github-st-presets", "ST Presets 角色卡"],
   ["github-st-worldbooks", "ST Presets 世界书"],
   ["github-teknium", "Teknium 角色卡"],
+  ["github-lumentale-card", "LumenTale 原始图片库"],
   ["chub", "Chub 归档"],
   ["char_tavern", "Character Tavern 归档"],
   ["janitorai", "JanitorAI 归档"],
@@ -61,12 +71,22 @@ export const builtinExploreSources = [
     root: "",
     label: "Teknium 角色卡",
     license: "MIT"
+  },
+  {
+    id: "github-lumentale-card",
+    kind: "github",
+    type: "character",
+    owner: "lovodllt",
+    repo: "LumenTale_card",
+    branch: "main",
+    root: "",
+    label: "LumenTale 原始图片库",
+    license: ""
   }
 ];
 
 const builtinSourceMap = new Map(builtinExploreSources.map((source) => [source.id, source]));
 
-export const normalizeExploreBaseUrl = (value = "") => String(value ?? "").trim().replace(/\/+$/, "");
 export const hasExploreSources = (baseUrl = "") =>
   builtinExploreSources.length > 0 || Boolean(normalizeExploreBaseUrl(baseUrl));
 
@@ -119,9 +139,19 @@ const buildRemoteImageUrl = (hash, variant) =>
 
 const githubDisplayName = (value) =>
   cleanString(value)
+    .replace(/__([a-f0-9]{8,12})$/i, "")
     .replace(/\.[^.]+$/, "")
     .replace(/[-_]+/g, " ")
     .replace(/\s+/g, " ");
+
+const normalizeGithubRelativePath = (value = "") => {
+  const normalized = String(value ?? "").replace(/\\/g, "/");
+  const parts = normalized.split("/").filter(Boolean);
+  if (parts.length >= 2 && /^(cards|originals)$/i.test(parts[0])) {
+    return parts.slice(1).join("/");
+  }
+  return normalized;
+};
 
 const localizeLabel = (value) => localizedLabels.get(cleanString(value).toLowerCase()) ?? cleanString(value);
 
@@ -130,71 +160,7 @@ const localizeTags = (tags = []) =>
     .map(localizeLabel)
     .filter((tag) => tag !== "原创" && tag !== "原创内容" && tag.toLowerCase() !== "original content");
 
-const condenseDescriptionText = (value = "", limit = 320) => {
-  const normalized = cleanString(value).replace(/\s+/g, " ");
-  if (!normalized) return "";
-  if (normalized.length <= limit) return normalized;
-
-  const clipped = normalized.slice(0, limit);
-  const lastSentence = Math.max(
-    clipped.lastIndexOf("。"),
-    clipped.lastIndexOf("！"),
-    clipped.lastIndexOf("？"),
-    clipped.lastIndexOf(". "),
-    clipped.lastIndexOf("! "),
-    clipped.lastIndexOf("? ")
-  );
-
-  if (lastSentence >= Math.floor(limit * 0.45)) {
-    return clipped.slice(0, lastSentence + 1).trim();
-  }
-
-  return `${clipped.trim()}...`;
-};
-
-export const condenseRenderableDescription = (value = "", limit = 220) => {
-  const normalized = cleanString(value)
-    .replace(/```[\s\S]*?```/g, " ")
-    .replace(/`([^`]+)`/g, "$1")
-    .replace(/!\[[^\]]*]\([^)]+\)/g, " ")
-    .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
-    .replace(/<\/?[^>]+>/g, " ")
-    .replace(/^#{1,6}\s+/gm, "")
-    .replace(/[*_~>-]+/g, " ")
-    .replace(/\s+/g, " ")
-    .trim();
-
-  return condenseDescriptionText(normalized, limit);
-};
-
-export const hasCjkText = (value = "") => /[\u3400-\u9fff]/.test(String(value ?? ""));
-
-export const buildExploreCardName = (value = "") => {
-  const normalized = cleanString(value);
-  if (!normalized) return "未命名条目";
-  return normalized.split(/\s+-\s+| — | – /)[0].trim() || normalized;
-};
-
-export const extractBackgroundSummary = (value = "", limit = 120) => {
-  const normalized = String(value ?? "").replace(/\r/g, "");
-  const headingPattern =
-    /(?:^|\n)(?:#{1,6}\s*(?:Description and Background|Background|描述与背景|背景设定|简介|角色背景)\s*\n)([\s\S]*?)(?=\n#{1,6}\s|\n<[^>]+>|$)/i;
-  const headingMatch = normalized.match(headingPattern);
-  const inlineHeadingMatch =
-    headingMatch?.[1]
-      ? null
-      : normalized.match(/(?:Description and Background|Background|描述与背景|背景设定|简介|角色背景)\s*[:：]?\s*([\s\S]*)$/i);
-  const source = headingMatch?.[1] ?? inlineHeadingMatch?.[1] ?? normalized;
-  const measurementHeavy =
-    /(?:Vitals?\s*&\s*Measurements|Body measurements|身体尺寸|生命体征和测量|胸围|腰围|臀围|罩杯|下胸围|脚尺码|身高)/i.test(source);
-  const descriptionBlockMatch = measurementHeavy
-    ? normalized.match(
-        /(?:^|\n)(?:#{1,6}\s*(?:Description|描述)\s*\n)([\s\S]*?)(?=\n#{1,6}\s|\n<[^>]+>|$)/i
-      )
-    : null;
-  const preferredSource = descriptionBlockMatch?.[1] ?? source;
-  return condenseRenderableDescription(preferredSource, limit);
-};
+export { buildExploreCardName, buildSourceInfo, collectImportedSourceUrls, condenseRenderableDescription, extractBackgroundSummary, hasCjkText, normalizeExploreBaseUrl };
 
 const normalizeExploreMarkdown = (value = "") =>
   String(value ?? "")
@@ -603,8 +569,9 @@ const buildGithubIndex = (source, payload) => {
     const relativePath = prefix ? entry.path.slice(prefix.length) : entry.path;
     if (!relativePath || relativePath.startsWith(".") || /(^|\/)README(\.|$)/i.test(relativePath)) continue;
 
-    const extension = relativePath.toLowerCase().endsWith(".png") ? ".png" : ".json";
-    const key = relativePath.slice(0, -extension.length);
+    const normalizedRelativePath = normalizeGithubRelativePath(relativePath);
+    const extension = normalizedRelativePath.toLowerCase().endsWith(".png") ? ".png" : ".json";
+    const key = normalizedRelativePath.slice(0, -extension.length);
     const node = nodes.get(key) ?? {
       key,
       id: encodeId(key),
@@ -886,9 +853,18 @@ const deriveGithubDetail = ({ source, item, payload, importedUrls = new Set() })
 export const fetchExploreItemDetail = async ({ baseUrl, source, id, importedUrls = new Set(), fetchImpl = fetch }) => {
   if (builtinSourceMap.has(source)) {
     const node = await getGithubNodeById(source, id, fetchImpl);
-    const payload = node.item.jsonPath
-      ? await fetchJsonAbsolute(githubRawUrl(node.source, node.item.jsonPath), fetchImpl)
-      : {};
+    let payload = null;
+    if (node.source.type === "character" && node.item.pngPath) {
+      try {
+        payload = parsePngCharacterCard((await fetchBufferAbsolute(githubRawUrl(node.source, node.item.pngPath), fetchImpl)).buffer);
+      } catch {
+        payload = null;
+      }
+    }
+    if (!payload && node.item.jsonPath) {
+      payload = await fetchJsonAbsolute(githubRawUrl(node.source, node.item.jsonPath), fetchImpl);
+    }
+    payload ??= {};
 
     if (node.source.type === "worldbook") {
       const entryCount = Object.keys(payload?.entries ?? {}).length || (Array.isArray(payload?.entries) ? payload.entries.length : 0);
@@ -952,13 +928,19 @@ export const fetchExploreItemDetail = async ({ baseUrl, source, id, importedUrls
 export const fetchExploreImportPayload = async ({ baseUrl, source, id, fetchImpl = fetch }) => {
   if (builtinSourceMap.has(source)) {
     const node = await getGithubNodeById(source, id, fetchImpl);
-    const payload = node.item.jsonPath
-      ? await fetchJsonAbsolute(githubRawUrl(node.source, node.item.jsonPath), fetchImpl)
-      : null;
-    const card =
-      node.source.type === "character" && node.item.pngPath
-        ? await fetchBufferAbsolute(githubRawUrl(node.source, node.item.pngPath), fetchImpl)
-        : null;
+    let payload = null;
+    let card = null;
+    if (node.source.type === "character" && node.item.pngPath) {
+      card = await fetchBufferAbsolute(githubRawUrl(node.source, node.item.pngPath), fetchImpl);
+      try {
+        payload = parsePngCharacterCard(card.buffer);
+      } catch {
+        payload = null;
+      }
+    }
+    if (!payload && node.item.jsonPath) {
+      payload = await fetchJsonAbsolute(githubRawUrl(node.source, node.item.jsonPath), fetchImpl);
+    }
 
     return {
       item: payload ? deriveGithubDetail({ source: node.source, item: node.item, payload }).item : normalizeBuiltInItem({
@@ -983,10 +965,19 @@ export const fetchExploreImportPayload = async ({ baseUrl, source, id, fetchImpl
       detail: payload,
       cardBuffer: card?.buffer ?? null,
       cardContentType: card?.contentType ?? "",
-      downloadUrl: node.item.pngPath ? githubRawUrl(node.source, node.item.pngPath) : "",
+      downloadUrl: node.item.pngPath
+        ? githubRawUrl(node.source, node.item.pngPath)
+        : node.item.jsonPath
+          ? githubRawUrl(node.source, node.item.jsonPath)
+          : "",
       sourceInfo: {
         name: node.source.label,
-        url: node.item.sourceUrl,
+        url:
+          (node.item.pngPath
+            ? githubRawUrl(node.source, node.item.pngPath)
+            : node.item.jsonPath
+              ? githubRawUrl(node.source, node.item.jsonPath)
+              : node.item.sourceUrl),
         license: node.source.license
       }
     };

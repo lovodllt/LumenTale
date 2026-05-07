@@ -19,13 +19,17 @@ import {
   suggestCharacterTags
 } from "./importers.js";
 import {
-  buildExploreCardName,
-  condenseRenderableDescription,
-  extractBackgroundSummary,
-  fetchExploreImportPayload,
-  hasCjkText,
-  isExplicitWorldbookPayload,
+  buildCardDisplayFields,
+  buildSourceInfo,
+  collectImportedSourceUrls,
   normalizeExploreBaseUrl
+} from "./explore-catalog.js";
+import {
+  fetchExploreImportPayload,
+  fetchExploreImageAsset,
+  fetchExploreItemDetail,
+  isExplicitWorldbookPayload,
+  searchExploreItems
 } from "./explore.js";
 import {
   exploreLibraryImagesPath,
@@ -68,7 +72,7 @@ const uploadDir = path.join(dataDir, "uploads");
 const runtimeFrontendDir = path.join(dataDir, "runtime-frontends");
 const exploreCacheDir = path.join(rootDir, "fixtures", "explore-cache");
 const exploreFullDir = exploreLibraryImagesPath;
-const exploreManifestPath = exploreLibraryIndexPath;
+const exploreIndexPath = exploreLibraryIndexPath;
 
 const getActivePreset = (data) => data.presets.find((preset) => preset.active) ?? data.presets[0];
 const exploreImageCache = new Map();
@@ -77,25 +81,16 @@ let exploreIndexMtimeMs = 0;
 const localExploreSourceLabels = {
   "github-st-presets": "ST Presets 角色卡",
   "github-st-worldbooks": "ST Presets 世界书",
-  "github-teknium": "Teknium 角色卡"
+  "github-teknium": "Teknium 角色卡",
+  "github-lumentale-card": "LumenTale 原始图片库"
 };
 const localExploreSourceTypes = {
   "github-st-presets": "character",
   "github-st-worldbooks": "worldbook",
-  "github-teknium": "character"
+  "github-teknium": "character",
+  "github-lumentale-card": "character"
 };
-const collectImportedSourceUrls = (snapshot) => {
-  const urls = new Set();
-  for (const character of snapshot.characters ?? []) {
-    const sourceUrl = String(character?.source?.url ?? "").trim();
-    if (sourceUrl) urls.add(sourceUrl);
-  }
-  for (const worldbook of snapshot.worldbooks ?? []) {
-    const sourceUrl = String(worldbook?.source?.url ?? "").trim();
-    if (sourceUrl) urls.add(sourceUrl);
-  }
-  return urls;
-};
+const remoteExploreSourceIds = new Set(["github-lumentale-card"]);
 const sanitizeCharacterTags = (tags = []) => normalizeTags(tags);
 const mergeTagLibrary = (data, tags = []) => {
   const merged = [...new Set([...(Array.isArray(data.tagLibrary) ? data.tagLibrary : []), ...normalizeTags(tags)])]
@@ -233,7 +228,6 @@ const buildDefaultSummary = () => ({
   sourceUpToMessageId: ""
 });
 const assetMessagePattern = /!\[asset:(.*?)\]\((.*?)\)/g;
-const cjkPattern = /[\u3400-\u9fff]/;
 const sanitizeMessageForPrompt = (content) =>
   String(content ?? "").replace(assetMessagePattern, (_match, name) => `[图片：${String(name || "用户上传图片").trim()}]`);
 const extractMessageAssetUrls = (content) => {
@@ -500,20 +494,20 @@ const resolveConversationConfigTemplate = ({ data, requestBody, character, world
 
 const hasRuntimePresentationConfig = (value) => Boolean(normalizeRuntimePresentationConfig(value));
 
-const seedExploreManifest = async () => {
+const seedExploreIndex = async () => {
   await fs.mkdir(exploreCacheDir, { recursive: true });
   try {
-    await fs.access(exploreManifestPath);
+    await fs.access(exploreIndexPath);
   } catch {
-    throw new Error(`缺少探索缓存索引: ${exploreManifestPath}`);
+    throw new Error(`缺少探索缓存索引: ${exploreIndexPath}`);
   }
 };
 
-const loadExploreManifest = async () => {
-  await seedExploreManifest();
+const loadExploreIndex = async () => {
+  await seedExploreIndex();
   try {
-    const stats = await fs.stat(exploreManifestPath);
     exploreLocalIndex = await readExploreLibraryIndex();
+    const stats = await fs.stat(exploreIndexPath);
     exploreIndexMtimeMs = stats.mtimeMs;
   } catch {
     exploreLocalIndex = { version: 2, cards: [] };
@@ -536,20 +530,20 @@ const getLatestExploreCardMtimeMs = async () => {
   }
 };
 
-const ensureExploreManifestFresh = async () => {
-  await seedExploreManifest();
+const ensureExploreIndexFresh = async () => {
+  await seedExploreIndex();
   try {
-    const [manifestStats, latestCardMtimeMs] = await Promise.all([
-      fs.stat(exploreManifestPath),
+    const [indexStats, latestCardMtimeMs] = await Promise.all([
+      fs.stat(exploreIndexPath),
       getLatestExploreCardMtimeMs()
     ]);
-    if (latestCardMtimeMs > manifestStats.mtimeMs) {
+    if (latestCardMtimeMs > indexStats.mtimeMs) {
       const cards = await readAllExploreCards();
       await rebuildExploreLibraryIndex(cards);
     }
-    const refreshedStats = await fs.stat(exploreManifestPath);
+    const refreshedStats = await fs.stat(exploreIndexPath);
     if (refreshedStats.mtimeMs !== exploreIndexMtimeMs) {
-      await loadExploreManifest();
+      await loadExploreIndex();
     }
   } catch {
     exploreLocalIndex = { version: 2, cards: [] };
@@ -572,47 +566,115 @@ const localExploreHasImage = async (source, id) => {
 };
 
 const getLocalExploreEntries = async () => {
-  await ensureExploreManifestFresh();
+  await ensureExploreIndexFresh();
   return Array.isArray(exploreLocalIndex.cards) ? exploreLocalIndex.cards : [];
 };
 
 const getLocalExploreEntry = async (source, id) => {
-  await ensureExploreManifestFresh();
+  await ensureExploreIndexFresh();
   const indexEntry = (exploreLocalIndex.cards ?? []).find((card) => card.source === source && card.id === id);
   if (!indexEntry) return null;
   const card = await readExploreCardRecord(source, id);
+  const displayFields = buildCardDisplayFields({
+    name: card.name || indexEntry.name,
+    cardName: card.cardName || indexEntry.cardName,
+    description: card.description || indexEntry.description,
+    originalDescription: card.originalDescription || indexEntry.originalDescription,
+    type: card.type || indexEntry.type,
+    summaryLimit: 92
+  });
   return {
     ...indexEntry,
     ...card,
     imageUrl: getManifestImageUrl(source, id, "full"),
     thumbnailUrl: getManifestImageUrl(source, id, "full"),
-    cardSummary: indexEntry.cardSummary || extractBackgroundSummary(card.description, 92)
+    name: displayFields.name,
+    cardName: displayFields.cardName,
+    cardSummary: displayFields.cardSummary
   };
 };
 
 const buildLocalExploreItem = (snapshot, entry) => {
   const importedSourceUrls = collectImportedSourceUrls(snapshot);
-  return ({
-  id: entry.id,
-  uid: entry.uid,
-  source: entry.source,
-  sourceLabel: entry.sourceLabel,
-  type: entry.type,
-  name: entry.name,
-  cardName: entry.cardName,
-  author: entry.author,
-  description: entry.description,
-  cardSummary: entry.cardSummary,
-  originalDescription: entry.originalDescription,
-  tags: entry.tags,
-  thumbnailUrl: entry.thumbnailUrl,
-  imageUrl: entry.imageUrl,
-  adult: entry.adult,
-  warnings: entry.warnings,
-  license: entry.license,
-  sourceUrl: entry.sourceUrl,
-  imported: importedSourceUrls.has(String(entry.sourceUrl ?? "").trim())
-});
+  const displayFields = buildCardDisplayFields({
+    name: entry.name,
+    cardName: entry.cardName,
+    description: entry.description,
+    originalDescription: entry.originalDescription,
+    type: entry.type,
+    summaryLimit: 92
+  });
+  return {
+    id: entry.id,
+    uid: entry.uid,
+    source: entry.source,
+    sourceLabel: entry.sourceLabel,
+    type: entry.type,
+    name: displayFields.name,
+    cardName: displayFields.cardName,
+    author: entry.author,
+    description: entry.description,
+    cardSummary: entry.cardSummary || displayFields.cardSummary,
+    originalDescription: entry.originalDescription,
+    tags: entry.tags,
+    thumbnailUrl: entry.thumbnailUrl,
+    imageUrl: entry.imageUrl,
+    adult: entry.adult,
+    warnings: entry.warnings,
+    license: entry.license,
+    sourceUrl: entry.sourceUrl,
+    imported: importedSourceUrls.has(String(entry.sourceUrl ?? "").trim())
+  };
+};
+
+const sortExploreItems = (items = []) =>
+  [...items].sort((left, right) => left.name.localeCompare(right.name, "zh-Hans-CN"));
+
+const pageExploreItems = (items = [], page = 1, perPage = 24) => {
+  const total = items.length;
+  const safePerPage = Math.max(1, Number(perPage) || 24);
+  const pages = Math.max(1, Math.ceil(total / safePerPage));
+  const currentPage = Math.min(Math.max(1, Number(page) || 1), pages);
+  const start = (currentPage - 1) * safePerPage;
+  return {
+    items: items.slice(start, start + safePerPage),
+    total,
+    page: currentPage,
+    perPage: safePerPage,
+    pages
+  };
+};
+
+const mergeExploreItems = (items = []) => {
+  const merged = new Map();
+  for (const item of items) {
+    const key = String(item?.sourceUrl ?? "").trim() || `${String(item?.source ?? "").trim()}:${String(item?.id ?? "").trim()}`;
+    if (!key) continue;
+    if (!merged.has(key)) {
+      merged.set(key, item);
+    }
+  }
+  return [...merged.values()];
+};
+
+const loadRemoteExploreSearch = async (snapshot, options = {}) => {
+  const remoteSource = String(options.source ?? "");
+  const importedUrls = collectImportedSourceUrls(snapshot);
+  const result = await searchExploreItems({
+    baseUrl: exploreBaseUrl,
+    source: remoteSource,
+    query: String(options.query ?? ""),
+    page: Number(options.page ?? 1),
+    perPage: Number(options.perPage ?? 24),
+    selectedTags: options.selectedTags ?? [],
+    excludedTags: options.excludedTags ?? [],
+    includeAdult: true,
+    importedUrls
+  });
+  return {
+    ...result,
+    items: result.items.map((item) => buildLocalExploreItem(snapshot, item))
+  };
 };
 
 const searchLocalExploreEntries = async (snapshot, { query = "", source = "all", page = 1, perPage = 24, selectedTags = [], excludedTags = [] }) => {
@@ -682,6 +744,38 @@ const searchLocalExploreEntries = async (snapshot, { query = "", source = "all",
   };
 };
 
+const searchExploreEntries = async (snapshot, options = {}) => {
+  const source = String(options.source ?? "all");
+  if (remoteExploreSourceIds.has(source)) {
+    return searchLocalExploreEntries(snapshot, { ...options, source });
+  }
+
+  return searchLocalExploreEntries(snapshot, { ...options, source: source === "all" ? "all" : source });
+};
+
+const getExploreDetail = async (snapshot, source, id) => {
+  const localEntry = await getLocalExploreEntry(source, id).catch(() => null);
+  if (localEntry) {
+    return getLocalExploreDetail(snapshot, source, id);
+  }
+
+  if (remoteExploreSourceIds.has(source)) {
+    const importedUrls = collectImportedSourceUrls(snapshot);
+    const detail = await fetchExploreItemDetail({
+      baseUrl: exploreBaseUrl,
+      source,
+      id,
+      importedUrls
+    });
+    return {
+      ...detail,
+      localEntry: null
+    };
+  }
+
+  throw new Error("这个探索条目还没有本地缓存。");
+};
+
 const getLocalExploreDetail = async (snapshot, source, id) => {
   const entry = await getLocalExploreEntry(source, id);
   if (!entry) {
@@ -722,11 +816,11 @@ const loadLocalExploreImportPayload = async (entry) => {
     cardBuffer: null,
     cardContentType: "image/webp",
     downloadUrl: entry.downloadUrl || entry.sourceUrl || "",
-    sourceInfo: {
+    sourceInfo: buildSourceInfo({
       name: entry.sourceLabel || entry.source,
       url: entry.sourceUrl,
       license: entry.license || undefined
-    }
+    })
   };
 };
 
@@ -760,192 +854,25 @@ const loadExploreImportPayloadWithFallback = async ({ entry, source, id }) => {
   });
 };
 
-const hasLocalizedChineseText = (value) => {
-  const text = String(value ?? "").trim();
-  if (!text || !cjkPattern.test(text)) return false;
-  return !/^这是(?:来自|一个可导入)/.test(text);
-};
+const fetchExploreImageSource = async ({ source, id, variant = "thumb" }) => {
+  const diskPath = getLocalExploreDiskImagePath(source, id);
+  try {
+    const buffer = await fs.readFile(diskPath);
+    return { buffer, fromDisk: true };
+  } catch {}
 
-const hasUsableTranslationPayload = (payload = {}) =>
-  Object.values(payload).some((value) => hasLocalizedChineseText(value));
-
-const translateTextBlock = async (data, fields = {}, instructions = []) => {
-  const preset = getActivePreset(data);
-  const provider = resolvePresetProvider(data, preset);
-  const normalizedProvider = provider ? normalizeProvider(provider) : null;
-  if (!preset || !normalizedProvider || normalizedProvider.enabled === false) {
-    return fields;
+  if (!remoteExploreSourceIds.has(source)) {
+    throw new Error("这个探索条目还没有图片缓存。");
   }
 
-  const entries = Object.entries(fields)
-    .map(([key, value]) => [key, String(value ?? "").trim()])
-    .filter(([, value]) => value);
-  if (entries.length === 0) {
-    return fields;
-  }
-
-  const task = [
-    "请把下面内容翻译成自然中文。",
-    "必须返回 JSON 对象，键名保持不变。",
-    "保留 Markdown 结构、列表、换行、代码块和角色设定格式。",
-    "不要添加解释，不要扩写，不要总结。",
-    ...instructions,
-    "输入字段：",
-    ...entries.map(([key, value]) => `${key}:\n${value}`)
-  ].join("\n\n");
-
-  const translatedText = await callUtilityModel({
-    provider: normalizedProvider,
-    preset,
-    messages: [{ role: "user", content: task }],
-    maxTokens: 1600
+  const remote = await fetchExploreImageAsset({
+    baseUrl: exploreBaseUrl,
+    source,
+    id,
+    hash: ""
   });
-  const payload = parseJsonObject(translatedText);
-  if (!hasUsableTranslationPayload(payload)) {
-    return fields;
-  }
-
-  return Object.fromEntries(
-    entries.map(([key, original]) => [key, String(payload?.[key] ?? original).trim() || original])
-  );
+  return { buffer: remote.buffer, fromDisk: false };
 };
-
-const maybeTranslateCharacterFields = async (data, character) => {
-  const translated = await translateTextBlock(data, {
-    name: character.name,
-    subtitle: character.subtitle,
-    description: character.description,
-    personality: character.personality,
-    scenario: character.scenario,
-    promptPrefix: character.promptPrefix,
-    promptNotes: character.promptNotes,
-    promptSuffix: character.promptSuffix,
-    firstMessage: character.firstMessage
-  }, [
-    "name 保持角色名风格自然，不要加括号注释。",
-    "subtitle 如果原文是宣传语或副标题，保持简短。",
-    "firstMessage 保持对话语气。"
-  ]);
-
-  return {
-    ...character,
-    name: translated.name ?? character.name,
-    subtitle: translated.subtitle ?? character.subtitle,
-    description: translated.description ?? character.description,
-    personality: translated.personality ?? character.personality,
-    scenario: translated.scenario ?? character.scenario,
-    promptPrefix: translated.promptPrefix ?? character.promptPrefix,
-    promptNotes: translated.promptNotes ?? character.promptNotes,
-    promptSuffix: translated.promptSuffix ?? character.promptSuffix,
-    firstMessage: translated.firstMessage ?? character.firstMessage
-  };
-};
-
-const buildFallbackExploreDescription = (detail) => {
-  const originalDescription = String(detail?.detail?.originalDescription ?? detail?.detail?.description ?? "").trim();
-  if (originalDescription) {
-    return originalDescription
-      .replace(/\s+/g, " ")
-      .slice(0, 320)
-      .trim();
-  }
-
-  const tags = Array.isArray(detail?.item?.tags) ? detail.item.tags.filter(Boolean).slice(0, 5) : [];
-  const typeLabel = detail?.item?.type === "worldbook" ? "世界书" : "角色卡";
-  const parts = [`这是一个可导入的${typeLabel}预览。`];
-  if (tags.length > 0) {
-    parts.push(`当前识别到的风格标签：${tags.join("、")}。`);
-  }
-  if (detail?.detail?.scenario) {
-    parts.push("条目包含明确场景设定，适合直接接入剧情或世界背景。");
-  }
-  if (detail?.detail?.personality) {
-    parts.push("人物性格信息已经收录，导入后可以继续精修语气和设定。");
-  }
-  return parts.join("");
-};
-
-const hasUsableStoredExploreTranslation = (stored) => {
-  if (!stored || typeof stored !== "object") return false;
-  return (
-    hasLocalizedChineseText(stored.description) ||
-    hasLocalizedChineseText(stored.firstMessage) ||
-    hasLocalizedChineseText(stored.personality) ||
-    hasLocalizedChineseText(stored.scenario)
-  );
-};
-
-const getExploreTranslationKey = (source, id) => `${String(source ?? "").trim()}:${String(id ?? "").trim()}`;
-
-const mergeExploreTranslation = (detail, translated = {}) => ({
-  ...detail,
-  item: {
-    ...detail.item,
-    name: translated.name ? String(translated.name).trim() : detail.item.name,
-    cardName: translated.name ? buildExploreCardName(String(translated.name).trim()) : detail.item.cardName,
-    description: translated.description ? String(translated.description).trim() : detail.item.description,
-    originalDescription: translated.originalDescription
-      ? String(translated.originalDescription).trim()
-      : detail.item.originalDescription,
-    firstMessage: translated.firstMessage ? String(translated.firstMessage).trim() : detail.item.firstMessage,
-    personality: translated.personality ? String(translated.personality).trim() : detail.item.personality,
-    scenario: translated.scenario ? String(translated.scenario).trim() : detail.item.scenario
-  },
-  detail: {
-    ...detail.detail,
-    description: translated.description ? String(translated.description).trim() : detail.detail.description,
-    firstMessage: translated.firstMessage ? String(translated.firstMessage).trim() : detail.detail.firstMessage,
-    personality: translated.personality ? String(translated.personality).trim() : detail.detail.personality,
-    scenario: translated.scenario ? String(translated.scenario).trim() : detail.detail.scenario
-  }
-});
-
-const getStoredExploreTranslation = async (data, source, id) => {
-  await ensureExploreManifestFresh();
-  const localStored = null;
-  if (hasUsableStoredExploreTranslation(localStored)) {
-    return localStored;
-  }
-  return localStored ?? null;
-};
-
-const applyExploreLocalization = async (data, detail) => {
-  let localized = detail;
-  const stored = await getStoredExploreTranslation(data, detail.item.source, detail.item.id);
-  if (hasUsableStoredExploreTranslation(stored)) {
-    localized = mergeExploreTranslation(localized, stored);
-  }
-  return localized;
-};
-
-const localizeExploreSearchItems = async (data, items = []) =>
-  Promise.all(
-    items.map(async (item) => {
-      const stored = await getStoredExploreTranslation(data, item.source, item.id);
-      const translated = hasUsableStoredExploreTranslation(stored) ? stored : null;
-      const localizedDescription = translated?.description ? String(translated.description).trim() : item.description;
-      const cardSummary = hasCjkText(localizedDescription)
-        ? extractBackgroundSummary(localizedDescription, 92)
-        : item.type === "worldbook"
-          ? "世界书设定预览，点开查看完整内容。"
-          : "角色设定预览，点开查看完整内容。";
-      const cardName = translated?.name ? buildExploreCardName(translated.name) : buildExploreCardName(item.name);
-      if (!translated) {
-        return {
-          ...item,
-          cardName,
-          cardSummary
-        };
-      }
-      return {
-        ...item,
-        name: translated.name ? String(translated.name).trim() : item.name,
-        cardName,
-        description: localizedDescription,
-        cardSummary
-      };
-    })
-  );
 
 const buildPromptContext = (data, character, conversation, options = {}) => {
   const normalizedConversation = normalizeConversationState(conversation);
@@ -1312,12 +1239,16 @@ const saveBufferToUploads = async (buffer, mimeType = "", originalName = "explor
   return `/uploads/${fileName}`;
 };
 
-const readUploadedJson = (request, label) => {
-  if (!request.file) {
+const isPngUpload = (file) =>
+  Boolean(file) &&
+  (String(file.mimetype ?? "").toLowerCase() === "image/png" || /\.png$/i.test(String(file.originalname ?? "")));
+
+const readUploadedJson = (file, label) => {
+  if (!file) {
     throw new Error(`No ${label} uploaded.`);
   }
   try {
-    return JSON.parse(request.file.buffer.toString("utf8"));
+    return JSON.parse(file.buffer.toString("utf8"));
   } catch {
     throw new Error(`${label} 不是有效的 JSON 文件。`);
   }
@@ -2082,18 +2013,21 @@ app.delete("/api/characters/:id", async (request, response) => {
   response.json({ ok: true, deletedId: deleted.id });
 });
 
-app.post("/api/import/character", upload.single("file"), async (request, response) => {
+app.post(
+  "/api/import/character",
+  upload.single("file"),
+  async (request, response) => {
   try {
     if (!request.file) {
       response.status(400).json({ error: "No file uploaded." });
       return;
     }
 
-    const isPng = request.file.originalname.toLowerCase().endsWith(".png");
     const shouldTranslate = String(request.body.translate ?? "false") === "true";
+    const isPng = isPngUpload(request.file);
     const payload = isPng
       ? parsePngCharacterCard(request.file.buffer)
-      : JSON.parse(request.file.buffer.toString("utf8"));
+      : readUploadedJson(request.file, "file");
 
     let character = normalizeCharacter(payload);
     if (shouldTranslate) {
@@ -2110,6 +2044,16 @@ app.post("/api/import/character", upload.single("file"), async (request, respons
         source: importedSource
       };
     }
+    if (isPng) {
+      character = {
+        ...character,
+        avatarUrl: await saveBufferToUploads(
+          request.file.buffer,
+          request.file.mimetype ?? "",
+          request.file.originalname ?? "character.png"
+        )
+      };
+    }
     const created = await store.update((data) => {
       data.characters.unshift(character);
       mergeTagLibrary(data, character.tags);
@@ -2119,7 +2063,8 @@ app.post("/api/import/character", upload.single("file"), async (request, respons
   } catch (error) {
     response.status(400).json({ error: error.message ?? "角色导入失败。" });
   }
-});
+  }
+);
 
 app.get("/api/worldbooks", (_request, response) => {
   response.json(store.snapshot().worldbooks);
@@ -2926,7 +2871,7 @@ app.post("/api/providers/test-chat", async (request, response) => {
 app.get("/api/explore/search", async (request, response) => {
   try {
     const snapshot = store.snapshot();
-    const result = await searchLocalExploreEntries(snapshot, {
+    const result = await searchExploreEntries(snapshot, {
       query: String(request.query.q ?? ""),
       source: String(request.query.source ?? "all"),
       page: Number(request.query.page ?? 1),
@@ -2953,10 +2898,7 @@ app.get("/api/explore/search", async (request, response) => {
 app.get("/api/explore/items/:source/:id", async (request, response) => {
   try {
     const snapshot = store.snapshot();
-    const detail = await applyExploreLocalization(
-      snapshot,
-      await getLocalExploreDetail(snapshot, request.params.source, request.params.id)
-    );
+    const detail = await getExploreDetail(snapshot, request.params.source, request.params.id);
     if (detail?.item?.tags?.length) {
       await store.update((data) => {
         const changed = mergeTagLibrary(data, detail.item.tags);
@@ -2981,8 +2923,7 @@ app.get("/api/explore/image/source/:source/:id", async (request, response) => {
   try {
     const source = request.params.source;
     const id = request.params.id;
-    const diskPath = getLocalExploreDiskImagePath(source, id);
-    const buffer = await fs.readFile(diskPath);
+    const { buffer } = await fetchExploreImageSource({ source, id, variant: String(request.query.variant ?? "full") });
     response.setHeader("cache-control", "public, max-age=1800");
     response.setHeader("content-type", "image/webp");
     response.send(buffer);
@@ -2995,8 +2936,7 @@ app.get("/api/explore/image/library/:source/:id", async (request, response) => {
   try {
     const source = request.params.source;
     const id = request.params.id;
-    const diskPath = getLocalExploreDiskImagePath(source, id);
-    const buffer = await fs.readFile(diskPath);
+    const { buffer } = await fetchExploreImageSource({ source, id, variant: String(request.query.variant ?? "full") });
     response.setHeader("cache-control", "public, max-age=1800");
     response.setHeader("content-type", "image/webp");
     response.send(buffer);
@@ -3010,7 +2950,7 @@ app.post("/api/explore/items/:source/:id/import", async (request, response) => {
     const source = request.params.source;
     const id = request.params.id;
     const snapshot = store.snapshot();
-    const detail = await getLocalExploreDetail(snapshot, source, id);
+    const detail = await getExploreDetail(snapshot, source, id);
     const explorePayload = await loadExploreImportPayloadWithFallback({
       entry: detail.localEntry,
       source,
@@ -3265,7 +3205,7 @@ app.use((error, _request, response, _next) => {
 });
 
 await store.init();
-await loadExploreManifest();
+await loadExploreIndex();
 app.listen(port, () => {
   console.log(`LumenTale API listening on http://localhost:${port}`);
 });
