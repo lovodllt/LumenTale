@@ -3,6 +3,11 @@ import { homedir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { randomUUID } from "node:crypto";
+import {
+  normalizeConversationConfigTemplate,
+  normalizeConversationContextSettings,
+  normalizeRuntimePresentationConfig
+} from "./importers.js";
 
 const now = () => new Date().toISOString();
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -14,6 +19,9 @@ const providerIdMigrationVersion = 1;
 const assetDisplayNameMigrationVersion = 1;
 const characterTagCleanupVersion = 1;
 const conversationContextVersion = 1;
+const cardRuntimeConfigVersion = 1;
+const cardConversationDefaultsVersion = 1;
+const tagLibraryVersion = 1;
 const providerSecretsFileName = "provider-secrets.json";
 const obsoleteFixtureSources = new Set([
   "https://raw.githubusercontent.com/SillyTavern/SillyTavern-Content/main/assets/character/default_CodingSensei.png",
@@ -158,14 +166,18 @@ const normalizeTagList = (tags = []) =>
       .filter((tag) => tag && tag !== "原创" && tag !== "原创内容")
   )].slice(0, 6);
 
-const normalizeConversationContextSettings = (value = {}) => ({
-  enableSummary: value?.enableSummary !== false,
-  enableMemory: value?.enableMemory !== false,
-  summaryStyle: "balanced",
-  memoryMode: "auto",
-  maxMemoryItems: Math.min(12, Math.max(1, Number(value?.maxMemoryItems) || 6)),
-  targetInputBudget: value?.targetInputBudget === undefined ? undefined : Math.min(12000, Math.max(512, Number(value.targetInputBudget) || 0))
-});
+const normalizeTagLibrary = (tags = []) =>
+  [...new Set(
+    (Array.isArray(tags) ? tags : [tags])
+      .flatMap((tag) => String(tag ?? "").split(/[,\u3001\uff0c]/))
+      .map((tag) => tag.trim())
+      .filter((tag) => tag && tag !== "原创" && tag !== "原创内容")
+  )].sort((a, b) => a.localeCompare(b, "zh-Hans-CN"));
+
+const collectKnownTags = (data) => [
+  ...(data.characters ?? []).flatMap((character) => character.tags ?? []),
+  ...(data.worldPacks ?? []).flatMap((worldPack) => worldPack.tags ?? [])
+];
 
 const normalizeConversationSummary = (value) => {
   if (!value || typeof value !== "object") return undefined;
@@ -200,6 +212,12 @@ const normalizeConversationMemoryItem = (item = {}) => {
     disabled: item.disabled === true
   };
 };
+
+const normalizeConversationRuntimeState = (value = {}) => ({
+  phase: String(value?.phase ?? "").trim() === "chat" ? "chat" : "intro",
+  introResultText: String(value?.introResultText ?? "").trim(),
+  enteredChatAt: String(value?.enteredChatAt ?? "").trim()
+});
 
 const findBySource = (items, fixture) =>
   items.find((item) => item.source?.url && item.source.url === fixture.source?.url) ??
@@ -375,6 +393,7 @@ const seedStore = () => {
     worldbooks: [],
     worldPacks: [],
     conversations: [],
+    tagLibrary: [],
     providers: [
       {
         id: localProviderId,
@@ -436,6 +455,7 @@ const ensureCollections = (data) => {
   data.providers = Array.isArray(data.providers) ? data.providers : [];
   data.presets = Array.isArray(data.presets) ? data.presets : [];
   data.assets = Array.isArray(data.assets) ? data.assets : [];
+  data.tagLibrary = Array.isArray(data.tagLibrary) ? data.tagLibrary : [];
   data.exploreTranslations =
     data.exploreTranslations && typeof data.exploreTranslations === "object" && !Array.isArray(data.exploreTranslations)
       ? data.exploreTranslations
@@ -522,9 +542,84 @@ const applyConversationContextMigration = (data) => {
       conversation.memoryItems = nextMemoryItems;
       changed = true;
     }
+
+    const nextRuntimeState = normalizeConversationRuntimeState(conversation.runtimeState);
+    if (JSON.stringify(nextRuntimeState) !== JSON.stringify(conversation.runtimeState ?? {})) {
+      conversation.runtimeState = nextRuntimeState;
+      changed = true;
+    } else if (!conversation.runtimeState) {
+      conversation.runtimeState = nextRuntimeState;
+      changed = true;
+    }
   }
 
   data.meta.conversationContextVersion = conversationContextVersion;
+  return changed;
+};
+
+const applyCardRuntimeConfigMigration = (data) => {
+  ensureCollections(data);
+  let changed = (data.meta.cardRuntimeConfigVersion ?? 0) < cardRuntimeConfigVersion;
+
+  for (const character of data.characters) {
+    const nextRuntime = normalizeRuntimePresentationConfig(character.runtime);
+    if (JSON.stringify(nextRuntime ?? null) !== JSON.stringify(character.runtime ?? null)) {
+      character.runtime = nextRuntime;
+      changed = true;
+    }
+  }
+
+  for (const worldPack of data.worldPacks) {
+    const nextRuntime = normalizeRuntimePresentationConfig(worldPack.runtime);
+    if (JSON.stringify(nextRuntime ?? null) !== JSON.stringify(worldPack.runtime ?? null)) {
+      worldPack.runtime = nextRuntime;
+      changed = true;
+    }
+  }
+
+  data.meta.cardRuntimeConfigVersion = cardRuntimeConfigVersion;
+  return changed;
+};
+
+const applyCardConversationDefaultsMigration = (data) => {
+  ensureCollections(data);
+  let changed = (data.meta.cardConversationDefaultsVersion ?? 0) < cardConversationDefaultsVersion;
+
+  for (const character of data.characters) {
+    const nextConfig = normalizeConversationConfigTemplate(character.defaultConversationConfig);
+    if (JSON.stringify(nextConfig ?? null) !== JSON.stringify(character.defaultConversationConfig ?? null)) {
+      character.defaultConversationConfig = nextConfig;
+      changed = true;
+    }
+  }
+
+  for (const worldPack of data.worldPacks) {
+    const nextConfig = normalizeConversationConfigTemplate(worldPack.defaultConversationConfig);
+    if (JSON.stringify(nextConfig ?? null) !== JSON.stringify(worldPack.defaultConversationConfig ?? null)) {
+      worldPack.defaultConversationConfig = nextConfig;
+      changed = true;
+    }
+  }
+
+  data.meta.cardConversationDefaultsVersion = cardConversationDefaultsVersion;
+  return changed;
+};
+
+const applyTagLibraryMigration = (data) => {
+  ensureCollections(data);
+  let changed = (data.meta.tagLibraryVersion ?? 0) < tagLibraryVersion;
+
+  const nextTagLibrary = normalizeTagLibrary([
+    ...(data.tagLibrary ?? []),
+    ...collectKnownTags(data)
+  ]);
+
+  if (JSON.stringify(nextTagLibrary) !== JSON.stringify(data.tagLibrary ?? [])) {
+    data.tagLibrary = nextTagLibrary;
+    changed = true;
+  }
+
+  data.meta.tagLibraryVersion = tagLibraryVersion;
   return changed;
 };
 
@@ -535,6 +630,9 @@ const normalizeStoreData = (data) => {
   changed = applyAssetDisplayNameMigration(data) || changed;
   changed = applyCharacterTagCleanupMigration(data) || changed;
   changed = applyConversationContextMigration(data) || changed;
+  changed = applyCardRuntimeConfigMigration(data) || changed;
+  changed = applyCardConversationDefaultsMigration(data) || changed;
+  changed = applyTagLibraryMigration(data) || changed;
   return changed;
 };
 

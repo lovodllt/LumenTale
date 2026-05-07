@@ -196,6 +196,168 @@ export const extractBackgroundSummary = (value = "", limit = 120) => {
   return condenseRenderableDescription(preferredSource, limit);
 };
 
+const normalizeExploreMarkdown = (value = "") =>
+  String(value ?? "")
+    .replace(/\r/g, "")
+    .replace(/[＃]+/g, "#")
+    .trim();
+
+const extractMarkdownSection = (value = "", headings = []) => {
+  const normalized = normalizeExploreMarkdown(value);
+  for (const heading of headings) {
+    const escaped = heading.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const pattern = new RegExp(
+      `(?:^|\\n)(?:#{1,6}\\s*${escaped}\\s*\\n)([\\s\\S]*?)(?=\\n#{1,6}\\s|\\n<[^>]+>|$)`,
+      "i"
+    );
+    const match = normalized.match(pattern);
+    if (match?.[1]?.trim()) {
+      return match[1].trim();
+    }
+  }
+  return "";
+};
+
+const toPlainLabelLine = (value = "") =>
+  String(value ?? "")
+    .replace(/[*_`>#]/g, "")
+    .replace(/^[\-\s]+/, "")
+    .trim();
+
+const extractLabeledValue = (value = "", labels = []) => {
+  const lines = normalizeExploreMarkdown(value).split("\n");
+  for (const line of lines) {
+    const plain = toPlainLabelLine(line);
+    if (!plain) continue;
+    for (const label of labels) {
+      const lower = plain.toLowerCase();
+      const needle = String(label).toLowerCase();
+      if (lower.startsWith(`${needle}:`) || lower.startsWith(`${needle}：`)) {
+        return plain.slice(label.length + 1).trim();
+      }
+    }
+  }
+  return "";
+};
+
+const isNarrativeParagraph = (value = "") => {
+  const normalized = String(value ?? "").trim();
+  if (!normalized || normalized.length < 32) return false;
+  if (/^(?:[-*]|\d+\.)\s/.test(normalized)) return false;
+  if (/^(?:#{1,6}\s)/.test(normalized)) return false;
+  if (/(?:Psychosexual|性心理|Sexual Archetype|Sexual Position|心理性欲|快感|Foreplay|kink)/i.test(normalized)) return false;
+  if (/(?:Vitals?\s*&\s*Measurements|Body measurements|身体尺寸|生命体征和测量|胸围|腰围|臀围|罩杯|下胸围|脚尺码|鞋\/脚|身高)/i.test(normalized)) return false;
+  if (/(?:Outfit|Wardrobe|服装|穿搭|外观细节|Accessories|配饰|武器：|武器:)/i.test(normalized) && normalized.length < 220) return false;
+
+  const labelLikeCount = (normalized.match(/(?:^|\s)[A-Za-z\u4e00-\u9fff][A-Za-z\u4e00-\u9fff\s/]{0,18}[:：]/g) ?? []).length;
+  if (labelLikeCount >= 3) return false;
+
+  const digitCount = (normalized.match(/\d/g) ?? []).length;
+  if (digitCount >= Math.max(8, Math.floor(normalized.length / 12))) return false;
+
+  return true;
+};
+
+const normalizeNarrativeBlock = (value = "", limit = 900) => {
+  const normalized = normalizeExploreMarkdown(value)
+    .replace(/```[\s\S]*?```/g, " ")
+    .replace(/!\[[^\]]*]\([^)]+\)/g, " ")
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
+    .replace(/<\/?[^>]+>/g, " ");
+
+  const paragraphs = normalized
+    .split(/\n\s*\n/g)
+    .map((paragraph) =>
+      paragraph
+        .split("\n")
+        .map((line) => line.trim())
+        .filter(Boolean)
+        .join(" ")
+        .trim()
+    )
+    .filter(isNarrativeParagraph);
+
+  if (paragraphs.length === 0) {
+    return condenseRenderableDescription(normalized, limit);
+  }
+
+  const kept = [];
+  let totalLength = 0;
+  for (const paragraph of paragraphs) {
+    const cleaned = paragraph.replace(/\s+/g, " ").trim();
+    if (!cleaned) continue;
+    const nextLength = totalLength + cleaned.length;
+    if (kept.length >= 2 && nextLength > limit) break;
+    kept.push(cleaned);
+    totalLength = nextLength;
+    if (kept.length >= 3 || totalLength >= Math.floor(limit * 0.85)) break;
+  }
+
+  const rendered = kept.join("\n\n").trim();
+  return rendered || condenseRenderableDescription(normalized, limit);
+};
+
+const looksLikeLegacyExploreDescription = (value = "") =>
+  /###\s*(?:描述与背景|世界观设定|使用感受|性格特征)(?:\s|$)/.test(normalizeExploreMarkdown(value));
+
+export const normalizeExploreDetailDescription = ({
+  name = "",
+  description = "",
+  originalDescription = "",
+  personality = "",
+  scenario = "",
+  tags = []
+} = {}) => {
+  const rawDescription = normalizeExploreMarkdown(originalDescription || description);
+  if (!rawDescription) return "";
+  if (looksLikeLegacyExploreDescription(rawDescription)) {
+    return rawDescription;
+  }
+
+  const title = buildExploreCardName(name);
+  const species = extractLabeledValue(rawDescription, ["种类", "物种", "Species", "Race", "Type"]);
+  const role = extractLabeledValue(rawDescription, ["定位", "身份", "职业", "Occupation", "Role"]);
+  const backgroundSection =
+    extractMarkdownSection(rawDescription, [
+      "Description and Background",
+      "Background",
+      "描述与背景",
+      "描述和背景",
+      "背景设定",
+      "简介",
+      "角色背景"
+    ]) || rawDescription;
+  const background = normalizeNarrativeBlock(backgroundSection, 980);
+  const personalityBlock = normalizeNarrativeBlock(personality, 420);
+  const scenarioBlock = normalizeNarrativeBlock(scenario, 420);
+  const cleanedTags = normalizeTags(tags).slice(0, 8);
+
+  const parts = [];
+  if (title) {
+    parts.push(`## ${title}`);
+  }
+  if (species) {
+    parts.push(`**种类：** ${species}`);
+  }
+  if (role) {
+    parts.push(`**定位：** ${role}`);
+  }
+  if (cleanedTags.length > 0) {
+    parts.push(`**风格标签：** ${cleanedTags.join("、")}`);
+  }
+  if (background) {
+    parts.push("### 描述与背景", background);
+  }
+  if (personalityBlock && !background.includes(personalityBlock)) {
+    parts.push("### 性格特征", personalityBlock);
+  }
+  if (scenarioBlock && !background.includes(scenarioBlock)) {
+    parts.push("### 世界观设定", scenarioBlock);
+  }
+
+  return parts.join("\n\n").trim() || rawDescription;
+};
+
 const buildLocalizedSummary = ({ type, sourceLabel, author = "", tags = [] }) => {
   const category = localizeTags(tags).join(" / ");
   const localizedAuthor = localizeLabel(author);
@@ -239,6 +401,15 @@ const filterExploreItemsByTags = (items = [], tags = []) => {
   return items.filter((item) => {
     const haystack = normalizeTags(item.tags).map((tag) => tag.toLowerCase());
     return required.every((tag) => haystack.includes(tag));
+  });
+};
+
+const excludeExploreItemsByTags = (items = [], tags = []) => {
+  const blocked = normalizeTags(tags).map((tag) => tag.toLowerCase());
+  if (blocked.length === 0) return items;
+  return items.filter((item) => {
+    const haystack = normalizeTags(item.tags).map((tag) => tag.toLowerCase());
+    return !blocked.some((tag) => haystack.includes(tag));
   });
 };
 
@@ -550,6 +721,7 @@ export const searchExploreItems = async ({
   page = 1,
   perPage = 24,
   selectedTags = [],
+  excludedTags = [],
   includeAdult = false,
   importedUrls = new Set(),
   fetchImpl = fetch
@@ -586,7 +758,7 @@ export const searchExploreItems = async ({
     });
   }
 
-  const filtered = filterExploreItemsByTags(items, selectedTags);
+  const filtered = excludeExploreItemsByTags(filterExploreItemsByTags(items, selectedTags), excludedTags);
   const availableTags = [...new Set(filtered.flatMap((item) => normalizeTags(item.tags)))].sort((a, b) =>
     a.localeCompare(b, "zh-Hans-CN")
   );

@@ -21,12 +21,15 @@ import { PresetsPage } from "./pages/PresetsPage";
 import { SettingsPage } from "./pages/SettingsPage";
 import { AssetsPage } from "./pages/AssetsPage";
 import { ExplorePage } from "./pages/ExplorePage";
+import { LaunchPage } from "./pages/LaunchPage";
+import { RuntimeRedirectPage } from "./pages/RuntimeRedirectPage";
 
 const emptyData: BootstrapData = {
   characters: [],
   worldbooks: [],
   worldPacks: [],
   conversations: [],
+  tagLibrary: [],
   providers: [],
   presets: [],
   assets: []
@@ -81,6 +84,8 @@ export default function App() {
   const currentTitle = useMemo(() => {
     if (location.pathname.startsWith("/me")) return "我的";
     if (location.pathname.startsWith("/explore")) return "探索";
+    if (location.pathname.startsWith("/launch")) return "介绍页";
+    if (location.pathname.startsWith("/play")) return "跳转中";
     if (location.pathname.startsWith("/characters")) return "角色卡";
     if (location.pathname.startsWith("/worldpacks")) return "世界包";
     if (location.pathname.startsWith("/worldbooks")) return "设定库";
@@ -212,11 +217,40 @@ export default function App() {
             }
           />
           <Route
+            path="/launch/:conversationId"
+            element={
+              <LaunchPage
+                assets={data.assets}
+                characters={data.characters}
+                conversations={data.conversations}
+                providers={data.providers}
+                worldbooks={data.worldbooks}
+                worldPacks={data.worldPacks}
+                presets={data.presets}
+                onConversationUpdate={updateConversation}
+              />
+            }
+          />
+          <Route
+            path="/play/:conversationId"
+            element={
+              <RuntimeRedirectPage
+                characters={data.characters}
+                conversations={data.conversations}
+                worldPacks={data.worldPacks}
+              />
+            }
+          />
+          <Route
             path="/characters"
             element={
               <CharactersPage
                 characters={data.characters}
+                conversations={data.conversations}
                 assets={data.assets}
+                knownTags={data.tagLibrary}
+                providers={data.providers}
+                presets={data.presets}
                 onCharacterUpdate={updateCharacter}
                 onRefresh={refresh}
               />
@@ -227,7 +261,11 @@ export default function App() {
             element={
               <CharactersPage
                 characters={data.characters}
+                conversations={data.conversations}
                 assets={data.assets}
+                knownTags={data.tagLibrary}
+                providers={data.providers}
+                presets={data.presets}
                 onCharacterUpdate={updateCharacter}
                 onRefresh={refresh}
               />

@@ -80,7 +80,12 @@ const sanitizeExploreDescription = (value?: string) =>
     .replace(/^\s*(?:[#>*\-\s]*)?(?:字符表模板|字符模板)\s*\n+/u, "")
     .trim();
 
-const getItemTitle = (item: ExploreItem) => item.cardName || item.name;
+const trimExploreTitle = (value?: string) =>
+  String(value ?? "")
+    .split(/\s*[|｜]\s*/u)[0]
+    .trim();
+
+const getItemTitle = (item: ExploreItem) => trimExploreTitle(item.cardName || item.name);
 
 const getItemSummary = (item: ExploreItem) =>
   sanitizeExploreDescription(item.cardSummary || item.description || item.originalDescription || "这个条目没有公开简介。");
@@ -88,6 +93,7 @@ const getItemSummary = (item: ExploreItem) =>
 export function ExplorePage({ onCharacterUpdate, onWorldbookUpdate, onRefresh }: ExplorePageProps) {
   const [query, setQuery] = useState("");
   const [items, setItems] = useState<ExploreItem[]>([]);
+  const [total, setTotal] = useState(0);
   const [selected, setSelected] = useState<ExploreDetailResponse | null>(null);
   const [configured, setConfigured] = useState(true);
   const [loading, setLoading] = useState(false);
@@ -130,11 +136,7 @@ export function ExplorePage({ onCharacterUpdate, onWorldbookUpdate, onRefresh }:
     [selectedTags, suggestedTags]
   );
   const visibleItems = useMemo(() => {
-    const activeTags = selectedTags.filter((tag) => tag !== "18+");
-    const locallyFiltered = tagMode === "blacklist"
-      ? items.filter((item) => !activeTags.some((tag) => item.tags.includes(tag)))
-      : items;
-    const sorted = [...locallyFiltered];
+    const sorted = [...items];
 
     switch (sortMode) {
       case "name-asc":
@@ -151,7 +153,7 @@ export function ExplorePage({ onCharacterUpdate, onWorldbookUpdate, onRefresh }:
     }
 
     return sorted;
-  }, [items, selectedTags, sortMode, tagMode]);
+  }, [items, sortMode]);
   const pageItems = useMemo(() => buildPageItems(page, pages), [page, pages]);
   const detailDescription = sanitizeExploreDescription(selected?.detail.description || selected?.item.description);
   const activeSortLabel = sortOptions.find((option) => option.id === sortMode)?.label ?? "默认顺序";
@@ -160,13 +162,16 @@ export function ExplorePage({ onCharacterUpdate, onWorldbookUpdate, onRefresh }:
     setLoading(true);
     setNotice("");
     try {
+      detailCacheRef.current.clear();
       const activeTags = selectedTags.filter((tag) => tag !== "18+");
       const tagParams = tagMode === "whitelist" ? activeTags : [];
+      const excludeTagParams = tagMode === "blacklist" ? activeTags : [];
       const result = await api.searchExplore({
         q: query,
         page: nextPage,
-        perPage: 24,
-        tags: tagParams
+        perPage: 25,
+        tags: tagParams,
+        excludeTags: excludeTagParams
       });
       setConfigured(result.sourceConfigured ?? result.configured);
       setItems(result.items);
@@ -175,12 +180,14 @@ export function ExplorePage({ onCharacterUpdate, onWorldbookUpdate, onRefresh }:
       setPage(result.page);
       setPageInput(String(result.page));
       setPages(Math.max(1, result.pages));
+      setTotal(Math.max(0, Number(result.total) || 0));
       setSelected(null);
       setDetailOpen(false);
       setDetailImageSrc("");
     } catch (error) {
       setNotice(error instanceof Error ? error.message : "探索搜索失败");
       setItems([]);
+      setTotal(0);
       setPageInput("1");
       setSelected(null);
       setDetailOpen(false);
@@ -233,17 +240,12 @@ export function ExplorePage({ onCharacterUpdate, onWorldbookUpdate, onRefresh }:
   const openDetail = async (item: ExploreItem) => {
     const key = `${item.source}:${item.id}`;
     const requestId = ++detailRequestRef.current;
-    const cached = detailCacheRef.current.get(key);
     const fallback = buildFallbackDetail(item);
 
     setNotice("");
     setDetailOpen(true);
-    setDetailLoading(!cached);
-    setSelected(cached ?? fallback);
-
-    if (cached) {
-      return;
-    }
+    setDetailLoading(true);
+    setSelected(buildLocalizedDetailFromItem(item, fallback));
 
     try {
       const detail = await api.fetchExploreItem(item.source, item.id);
@@ -451,6 +453,13 @@ export function ExplorePage({ onCharacterUpdate, onWorldbookUpdate, onRefresh }:
                 </button>
               );
             })}
+            <div className="explore-total-chip">收录总数 {total}</div>
+          </div>
+        )}
+
+        {quickTags.length === 0 && configured && (
+          <div className="explore-chip-row">
+            <div className="explore-total-chip">收录总数 {total}</div>
           </div>
         )}
 
@@ -576,8 +585,7 @@ export function ExplorePage({ onCharacterUpdate, onWorldbookUpdate, onRefresh }:
             <div className="detail-title explore-detail-title">
               <div className="explore-detail-heading">
                 <span className="library-kicker">{selected.item.type === "worldbook" ? "世界书" : "角色卡"}</span>
-                <h2>{selected.item.name}</h2>
-                <p>{selected.item.author || selected.item.sourceLabel || selected.item.source}</p>
+                <h2>{getItemTitle(selected.item)}</h2>
               </div>
               <div className="button-row">
                 <button className="icon-button" onClick={closeDetail} title="关闭" type="button">
@@ -647,13 +655,6 @@ export function ExplorePage({ onCharacterUpdate, onWorldbookUpdate, onRefresh }:
                 {detailDescription && (
                   <section className="prompt-section explore-detail-block explore-detail-copy">
                     <RichText content={detailDescription} className="explore-summary rich-copy" />
-                  </section>
-                )}
-
-                {selected.item.type === "character" && selected.detail.firstMessage && (
-                  <section className="prompt-section explore-detail-block">
-                    <h3>开场白</h3>
-                    <RichText content={selected.detail.firstMessage} className="explore-summary rich-copy explore-opening-preview" />
                   </section>
                 )}
               </div>

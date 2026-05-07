@@ -1,7 +1,6 @@
-import { ChangeEvent, useEffect, useRef, useState } from "react";
-import { BookOpen, Check, Download, Import, Plus, Save, Search, SlidersHorizontal, Trash2, X } from "lucide-react";
+import { ChangeEvent, useEffect, useMemo, useRef, useState } from "react";
+import { BookOpen, Check, Download, Import, Plus, Search, SlidersHorizontal, Trash2, X } from "lucide-react";
 import { useNavigate, useParams } from "react-router-dom";
-import { EmptyState } from "../components/Shell";
 import { api, downloadJson } from "../lib/api";
 import type { Worldbook } from "../lib/types";
 import { useAutoDismissMessage } from "../lib/useAutoDismissMessage";
@@ -15,11 +14,13 @@ type WorldbooksPageProps = {
 };
 
 const tabs = ["概览", "条目", "导入检查", "来源", "导出"];
+const worldbookCovers = [worldCampus, worldArchive];
 
 export function WorldbooksPage({ worldbooks, onWorldbookUpdate, onRefresh }: WorldbooksPageProps) {
   const { worldbookId } = useParams();
   const navigate = useNavigate();
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const detailBodyRef = useRef<HTMLDivElement>(null);
   const selected = worldbooks.find((book) => book.id === worldbookId);
   const [draft, setDraft] = useState<Worldbook | null>(selected ?? null);
   const [notice, setNotice] = useAutoDismissMessage();
@@ -28,12 +29,22 @@ export function WorldbooksPage({ worldbooks, onWorldbookUpdate, onRefresh }: Wor
   const [inspectQuery, setInspectQuery] = useState("");
   const [selectionMode, setSelectionMode] = useState(false);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [saving, setSaving] = useState(false);
+  const lastSavedDraftRef = useRef<string>("");
 
   useEffect(() => {
     setDraft(selected ?? null);
     setActiveTab(tabs[0]);
     setInspectQuery("");
   }, [selected?.id]);
+
+  useEffect(() => {
+    lastSavedDraftRef.current = selected ? JSON.stringify(selected) : "";
+  }, [selected?.id, selected?.updatedAt]);
+
+  useEffect(() => {
+    detailBodyRef.current?.scrollTo({ top: 0, behavior: "auto" });
+  }, [activeTab, draft?.id]);
 
   const openBook = (worldbook: Worldbook) => {
     if (selectionMode) {
@@ -45,17 +56,33 @@ export function WorldbooksPage({ worldbooks, onWorldbookUpdate, onRefresh }: Wor
     navigate(`/worldbooks/${worldbook.id}`);
   };
 
+  const closeBook = () => {
+    navigate("/worldbooks");
+    setDraft(null);
+  };
+
   const updateDraft = (field: keyof Worldbook) => (event: ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) => {
     if (!draft) return;
     setDraft({ ...draft, [field]: event.target.value });
   };
 
-  const save = async () => {
+  useEffect(() => {
     if (!draft) return;
-    const updated = await api.saveWorldbook(draft);
-    onWorldbookUpdate(updated);
-    setNotice("已保存世界书");
-  };
+    const serialized = JSON.stringify(draft);
+    if (serialized === lastSavedDraftRef.current) return;
+    const timer = window.setTimeout(async () => {
+      try {
+        setSaving(true);
+        const updated = await api.saveWorldbook(draft);
+        lastSavedDraftRef.current = JSON.stringify(updated);
+        onWorldbookUpdate(updated);
+        setDraft(updated);
+      } finally {
+        setSaving(false);
+      }
+    }, 420);
+    return () => window.clearTimeout(timer);
+  }, [draft]);
 
   const exportWorldbook = async () => {
     if (!draft) return;
@@ -168,28 +195,34 @@ export function WorldbooksPage({ worldbooks, onWorldbookUpdate, onRefresh }: Wor
     await onRefresh();
     if (selectedIds.includes(draft?.id ?? "")) {
       navigate("/worldbooks");
+      setDraft(null);
     }
   };
 
-  const filteredWorldbooks = worldbooks.filter((book) =>
-    `${book.name} ${book.description} ${book.entries.map((entry) => entry.title).join(" ")}`
-      .toLowerCase()
-      .includes(query.toLowerCase())
+  const filteredWorldbooks = useMemo(
+    () =>
+      worldbooks.filter((book) =>
+        `${book.name} ${book.description} ${book.entries.map((entry) => entry.title).join(" ")}`
+          .toLowerCase()
+          .includes(query.toLowerCase())
+      ),
+    [worldbooks, query]
   );
-  const inspectedEntries = draft?.entries.filter((entry) =>
-    `${entry.title} ${entry.keys.join(" ")} ${entry.content}`
-      .toLowerCase()
-      .includes(inspectQuery.toLowerCase())
-  ) ?? [];
-  const worldbookCovers = [worldCampus, worldArchive];
+
+  const inspectedEntries =
+    draft?.entries.filter((entry) =>
+      `${entry.title} ${entry.keys.join(" ")} ${entry.content}`
+        .toLowerCase()
+        .includes(inspectQuery.toLowerCase())
+    ) ?? [];
 
   return (
-    <div className="worldbook-layout">
-      <section className="library-main">
-        <div className="section-head">
+    <div className="collection-page worldbooks-page-refined">
+      <section className="library-main characters-library-main worldbooks-library-main">
+        <div className="section-head characters-head worldbooks-head">
           <div>
             <h2>设定库</h2>
-            <p>这里是世界内部使用的设定条目库。大型玩法本身请在“世界”页面管理。</p>
+            <p>世界书条目库。卡片页只展示封面和名称，条目、导入检查和来源都收进详情窗。</p>
           </div>
           <div className="button-row">
             {selectionMode ? (
@@ -223,61 +256,77 @@ export function WorldbooksPage({ worldbooks, onWorldbookUpdate, onRefresh }: Wor
             )}
           </div>
         </div>
-        {notice && <div className="inline-notice">{notice}</div>}
+        {notice && !draft && <div className="inline-notice">{notice}</div>}
 
-        <div className="filterbar">
+        <div className="filterbar characters-filterbar">
           <label>
             <Search size={16} />
-            <input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="搜索设定条目..." />
+            <input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="搜索设定集或条目..." />
           </label>
         </div>
 
-        <div className="character-grid">
-          {filteredWorldbooks.map((book, index) => (
-            <button
-              className={`collection-card worldbook ${book.id === selected?.id ? "active" : ""} ${selectedIds.includes(book.id) ? "item-selected" : ""}`}
-              key={book.id}
-              onClick={() => openBook(book)}
-            >
-              {selectionMode && (
-                <span className={`selection-indicator ${selectedIds.includes(book.id) ? "active" : ""}`}>
-                  {selectedIds.includes(book.id) && <Check size={14} />}
-                </span>
-              )}
-              <div className="collection-cover worldbook-cover">
-                <img src={worldbookCovers[index % worldbookCovers.length]} alt="" />
-              </div>
-              <strong>{book.name}</strong>
-            </button>
-          ))}
+        <div className="character-grid characters-explore-grid worldbooks-explore-grid">
+          {filteredWorldbooks.map((book, index) => {
+            const active = selectedIds.includes(book.id);
+            return (
+              <button
+                className={`collection-card explore-like-character-card worldbook-collection-card ${book.id === selected?.id ? "active" : ""} ${active ? "item-selected" : ""}`}
+                key={book.id}
+                onClick={() => openBook(book)}
+                type="button"
+              >
+                {selectionMode && (
+                  <span className={`selection-indicator ${active ? "active" : ""}`}>
+                    {active && <Check size={14} />}
+                  </span>
+                )}
+                <div className="explore-card-media character-card-media">
+                  <div className="explore-thumb collection-cover worldbook-cover character-cover-frame">
+                    <img src={worldbookCovers[index % worldbookCovers.length]} alt="" />
+                    <div className="explore-card-overlay" />
+                    <div className="explore-card-copy character-card-copy">
+                      <strong>{book.name}</strong>
+                    </div>
+                  </div>
+                </div>
+              </button>
+            );
+          })}
         </div>
       </section>
 
-      <aside className="detail-panel">
-        {draft ? (
-          <>
-            <div className="detail-title">
-              <div>
+      {draft ? (
+        <div className="modal-backdrop" role="dialog" aria-modal="true">
+          <section className="floating-detail worldbook-detail worldbook-detail-refined">
+            <div className="detail-title worldbook-detail-titlebar">
+              <div className="detail-title-copy character-hero-copy">
                 <span className="library-kicker">设定集</span>
-                <h2>{draft.name}</h2>
+                <div className="character-hero-heading">
+                  <h2>{draft.name}</h2>
+                  <p className="character-detail-subcopy">条目维护、导入检查、来源和导出都收在这里处理。</p>
+                </div>
               </div>
-              <div className="button-row">
-                <button className="ghost-button" onClick={addEntry}>
-                  <Plus size={16} /> 新建条目
-                </button>
-                <button className="ghost-button" onClick={exportWorldbook}>
-                  <Download size={16} /> 导出
-                </button>
-                <button className="danger-button" onClick={deleteWorldbook}>
-                  <Trash2 size={16} /> 删除
-                </button>
-                <button className="primary-button" onClick={save}>
-                  <Save size={16} /> 保存
-                </button>
+              <div className="button-row character-detail-actions refined">
+                <div className="button-row character-action-cluster primary-actions">
+                  <button className="primary-button" onClick={addEntry}>
+                    <Plus size={16} /> 新建条目
+                  </button>
+                  <button className="ghost-button" onClick={exportWorldbook}>
+                    <Download size={16} /> 导出
+                  </button>
+                  <button className="danger-button" onClick={deleteWorldbook}>
+                    <Trash2 size={16} /> 删除
+                  </button>
+                </div>
+                <div className="button-row character-action-cluster compact icon-actions">
+                  <button className="icon-button" onClick={closeBook} title="关闭">
+                    <X size={17} />
+                  </button>
+                </div>
               </div>
             </div>
 
-            <div className="tabs">
+            <div className="tabs character-tabs-refined">
               {tabs.map((tab) => (
                 <button className={tab === activeTab ? "active" : ""} key={tab} onClick={() => setActiveTab(tab)}>
                   {tab}
@@ -285,157 +334,166 @@ export function WorldbooksPage({ worldbooks, onWorldbookUpdate, onRefresh }: Wor
               ))}
             </div>
 
-            {activeTab === "概览" && (
-              <div className="worldbook-overview">
-                <aside className="worldbook-cover-panel">
-                  <div className="collection-cover worldbook-cover">
-                    <img src={worldbookCovers[0]} alt="" />
-                  </div>
-                  <div>
-                    <strong>{draft.entries.length}</strong>
-                    <span>世界书条目</span>
-                  </div>
-                </aside>
-                <div className="form-grid one">
-                  <label>
-                    名称
-                    <input value={draft.name} onChange={updateDraft("name")} />
-                  </label>
-                  <label>
-                    描述
-                    <textarea value={draft.description} onChange={updateDraft("description")} />
-                  </label>
-                </div>
-              </div>
-            )}
+            <div className="modal-notice-stack">
+              {notice && <div className="inline-notice modal-inline-notice">{notice}</div>}
+              {saving && <div className="inline-notice modal-inline-notice saving-inline-notice">正在保存修改…</div>}
+            </div>
 
-            {activeTab === "条目" && (
-              <div className="entry-stack">
-                {draft.entries.map((entry) => (
-                  <article className="worldbook-entry-card" key={entry.id}>
-                    <div className="entry-card-head">
-                      <BookOpen size={18} />
-                      <strong>{entry.title || "未命名条目"}</strong>
-                      <button className="icon-button" onClick={() => deleteEntry(entry.id)} title="删除条目">
-                        <Trash2 size={14} />
-                      </button>
+            <div className="detail-body character-detail-body-refined" ref={detailBodyRef}>
+              {activeTab === "概览" && (
+                <div className="overview-layout worldbook-overview worldbook-overview-refined">
+                  <aside className="worldbook-cover-panel worldbook-cover-panel-refined">
+                    <div className="collection-cover worldbook-cover worldbook-summary-cover">
+                      <img src={worldbookCovers[0]} alt="" />
                     </div>
-                    <div className="entry-fields">
+                    <div className="worldbook-summary-meta">
+                      <strong>{draft.entries.length}</strong>
+                      <span>世界书条目</span>
+                    </div>
+                  </aside>
+                  <div className="form-grid one worldbook-main-stack">
+                    <section className="character-tab-panel">
                       <label>
-                        条目名
-                        <input value={entry.title} onChange={updateEntry(entry.id, "title")} />
+                        <span className="section-label">名称</span>
+                        <input value={draft.name} onChange={updateDraft("name")} />
                       </label>
-                      <label>
-                        关键词
-                        <input value={entry.keys.join("、")} onChange={updateEntry(entry.id, "keys")} />
-                      </label>
-                      <label>
-                        优先级
-                        <input type="number" value={entry.priority} onChange={updateEntry(entry.id, "priority")} />
-                      </label>
-                      <label>
-                        插入位置
-                        <select value={entry.position} onChange={updateEntry(entry.id, "position")}>
-                          <option value="system">系统提示</option>
-                          <option value="before_char">角色前</option>
-                          <option value="after_char">角色后</option>
-                        </select>
-                      </label>
-                      <label className="provider-toggle-row">
-                        <input
-                          type="checkbox"
-                          checked={entry.enabled}
-                          onChange={updateEntry(entry.id, "enabled")}
-                        />
+                    </section>
+                    <section className="entry-stack character-tab-panel character-description-panel">
+                      <div className="character-panel-head">
+                        <strong>设定简介</strong>
+                      </div>
+                      <textarea className="collapsible-textarea spacious-textarea refined-editor-textarea" value={draft.description} onChange={updateDraft("description")} />
+                    </section>
+                  </div>
+                </div>
+              )}
+
+              {activeTab === "条目" && (
+                <div className="entry-stack worldbook-entry-stack-refined">
+                  {draft.entries.map((entry) => (
+                    <article className="worldbook-entry-card character-tab-panel" key={entry.id}>
+                      <div className="entry-card-head">
+                        <BookOpen size={18} />
+                        <strong>{entry.title || "未命名条目"}</strong>
+                        <button className="icon-button" onClick={() => deleteEntry(entry.id)} title="删除条目">
+                          <Trash2 size={14} />
+                        </button>
+                      </div>
+                      <div className="entry-fields">
+                        <label>
+                          条目名
+                          <input value={entry.title} onChange={updateEntry(entry.id, "title")} />
+                        </label>
+                        <label>
+                          关键词
+                          <input value={entry.keys.join("、")} onChange={updateEntry(entry.id, "keys")} />
+                        </label>
+                        <label>
+                          优先级
+                          <input type="number" value={entry.priority} onChange={updateEntry(entry.id, "priority")} />
+                        </label>
+                        <label>
+                          插入位置
+                          <select value={entry.position} onChange={updateEntry(entry.id, "position")}>
+                            <option value="system">系统提示</option>
+                            <option value="before_char">角色前</option>
+                            <option value="after_char">角色后</option>
+                          </select>
+                        </label>
+                        <label className="provider-toggle-row worldbook-entry-toggle">
+                          <input
+                            type="checkbox"
+                            checked={entry.enabled}
+                            onChange={updateEntry(entry.id, "enabled")}
+                          />
+                          <span>启用条目</span>
+                        </label>
+                        <label className="wide">
+                          内容
+                          <textarea value={entry.content} onChange={updateEntry(entry.id, "content")} />
+                        </label>
+                      </div>
+                    </article>
+                  ))}
+                  {draft.entries.length === 0 && <div className="empty-inline">这本世界书还没有条目。</div>}
+                </div>
+              )}
+
+              {activeTab === "导入检查" && (
+                <div className="entry-stack worldbook-inspect-stack-refined">
+                  <article className="character-tab-panel">
+                    <strong>导入结果检查</strong>
+                    <p>这里直接读取当前世界书条目，方便确认导入是否完整、关键词是否合理。</p>
+                    <div className="mode-grid">
+                      <article className="active">
+                        <strong>{draft.entries.length}</strong>
+                        <span>总条目数</span>
+                      </article>
+                      <article>
+                        <strong>{draft.entries.filter((entry) => entry.enabled).length}</strong>
                         <span>启用条目</span>
-                      </label>
-                      <label className="wide">
-                        内容
-                        <textarea value={entry.content} onChange={updateEntry(entry.id, "content")} />
-                      </label>
+                      </article>
                     </div>
                   </article>
-                ))}
-                {draft.entries.length === 0 && <div className="empty-inline">这本世界书还没有条目。</div>}
-              </div>
-            )}
 
-            {activeTab === "导入检查" && (
-              <div className="entry-stack">
-                <article>
-                  <strong>导入结果检查</strong>
-                  <p>这里会直接读取当前世界书的条目内容，方便你确认导入是否完整、关键词是否合理。</p>
-                  <div className="mode-grid">
-                    <article className="active">
-                      <strong>{draft.entries.length}</strong>
-                      <span>总条目数</span>
-                    </article>
-                    <article>
-                      <strong>{draft.entries.filter((entry) => entry.enabled).length}</strong>
-                      <span>启用条目</span>
-                    </article>
+                  <div className="filterbar single">
+                    <label>
+                      <Search size={16} />
+                      <input
+                        value={inspectQuery}
+                        onChange={(event) => setInspectQuery(event.target.value)}
+                        placeholder="搜索条目名、关键词或内容..."
+                      />
+                    </label>
                   </div>
-                </article>
 
-                <div className="filterbar single">
-                  <label>
-                    <Search size={16} />
-                    <input
-                      value={inspectQuery}
-                      onChange={(event) => setInspectQuery(event.target.value)}
-                      placeholder="搜索条目名、关键词或内容..."
-                    />
-                  </label>
+                  <div className="inspect-entry-list">
+                    {inspectedEntries.map((entry) => (
+                      <section className="inspect-entry-card" key={entry.id}>
+                        <div className="inspect-entry-head">
+                          <strong>{entry.title}</strong>
+                          <small>优先级 {entry.priority}</small>
+                        </div>
+                        <div className="meta-tags">
+                          {entry.keys.map((key) => (
+                            <span key={key}>{key}</span>
+                          ))}
+                        </div>
+                        <p>{entry.content}</p>
+                      </section>
+                    ))}
+                    {inspectedEntries.length === 0 && (
+                      <div className="empty-inline">没有匹配到条目，可以换个关键词再试。</div>
+                    )}
+                  </div>
                 </div>
+              )}
 
-                <div className="inspect-entry-list">
-                  {inspectedEntries.map((entry) => (
-                    <section className="inspect-entry-card" key={entry.id}>
-                      <div className="inspect-entry-head">
-                        <strong>{entry.title}</strong>
-                        <small>优先级 {entry.priority}</small>
-                      </div>
-                      <div className="meta-tags">
-                        {entry.keys.map((key) => (
-                          <span key={key}>{key}</span>
-                        ))}
-                      </div>
-                      <p>{entry.content}</p>
-                    </section>
-                  ))}
-                  {inspectedEntries.length === 0 && (
-                    <div className="empty-inline">没有匹配到条目，可以换个关键词再试。</div>
-                  )}
+              {activeTab === "来源" && (
+                <div className="entry-stack worldbook-source-stack-refined">
+                  <article className="character-tab-panel">
+                    <strong>{draft.source?.name ?? "本地创建"}</strong>
+                    <p>{draft.source?.url ?? "这本世界书没有外部来源记录。"}</p>
+                    {draft.source?.license && <p>{draft.source.license}</p>}
+                  </article>
                 </div>
-              </div>
-            )}
+              )}
 
-            {activeTab === "来源" && (
-              <div className="entry-stack">
-                <article>
-                  <strong>{draft.source?.name ?? "本地创建"}</strong>
-                  <p>{draft.source?.url ?? "这本世界书没有外部来源记录。"}</p>
-                  {draft.source?.license && <p>{draft.source.license}</p>}
-                </article>
-              </div>
-            )}
-
-            {activeTab === "导出" && (
-              <div className="entry-stack">
-                <article>
-                  <strong>导出世界书</strong>
-                  <p>导出会保留当前名称、描述、条目、关键词和优先级，方便迁移或备份。</p>
-                </article>
-                <button className="primary-button" onClick={exportWorldbook}>
-                  <Download size={16} /> 导出世界书 JSON
-                </button>
-              </div>
-            )}
-          </>
-        ) : (
-          <EmptyState title="选中一组设定后，右侧会显示完整内容与导入检查。" />
-        )}
-      </aside>
+              {activeTab === "导出" && (
+                <div className="entry-stack worldbook-export-stack-refined">
+                  <article className="character-tab-panel">
+                    <strong>导出世界书</strong>
+                    <p>导出会保留当前名称、描述、条目、关键词和优先级，方便迁移或备份。</p>
+                  </article>
+                  <button className="primary-button worldbook-export-button" onClick={exportWorldbook}>
+                    <Download size={16} /> 导出世界书 JSON
+                  </button>
+                </div>
+              )}
+            </div>
+          </section>
+        </div>
+      ) : null}
     </div>
   );
 }

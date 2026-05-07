@@ -3,6 +3,7 @@ import type {
   BootstrapData,
   Character,
   Conversation,
+  ConversationConfigTemplate,
   ConversationContextSettings,
   ConversationMemoryItem,
   ExploreDetailResponse,
@@ -56,16 +57,34 @@ export const downloadJson = async (path: string, filename: string) => {
   URL.revokeObjectURL(url);
 };
 
+export const downloadFile = async (path: string, filename: string) => {
+  const response = await fetch(path);
+  if (!response.ok) {
+    const payload = await response.json().catch(() => ({}));
+    throw new Error(payload.error ?? "Download failed.");
+  }
+  const blob = await response.blob();
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  URL.revokeObjectURL(url);
+};
+
 export const api = {
   bootstrap: () => request<BootstrapData>("/api/bootstrap"),
-  searchExplore: (params: { q?: string; source?: string; page?: number; perPage?: number; includeAdult?: boolean; tags?: string[] }) => {
+  searchExplore: (params: { q?: string; source?: string; page?: number; perPage?: number; includeAdult?: boolean; tags?: string[]; excludeTags?: string[] }) => {
     const search = new URLSearchParams({
       q: params.q ?? "",
       source: params.source ?? "all",
       page: String(params.page ?? 1),
       perPage: String(params.perPage ?? 24),
       includeAdult: String(Boolean(params.includeAdult)),
-      tags: (params.tags ?? []).join(",")
+      tags: (params.tags ?? []).join(","),
+      excludeTags: (params.excludeTags ?? []).join(",")
     });
     return request<ExploreSearchResponse>(`/api/explore/search?${search.toString()}`);
   },
@@ -85,12 +104,13 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ content })
     }),
-  createConversation: (payload: { characterId?: string; worldPackId?: string; preset?: Preset }) =>
+  createConversation: (payload: { characterId?: string; worldPackId?: string; preset?: Preset; config?: ConversationConfigTemplate; title?: string }) =>
     request<Conversation>("/api/conversations", {
       method: "POST",
       body: JSON.stringify({
         characterId: payload.characterId ?? "",
         worldPackId: payload.worldPackId ?? "",
+        title: payload.title ?? "",
         presetId: payload.preset?.id,
         providerId: payload.preset?.providerId,
         model: payload.preset?.model,
@@ -98,7 +118,8 @@ export const api = {
         topP: payload.preset?.topP,
         maxTokens: payload.preset?.maxTokens,
         frequencyPenalty: payload.preset?.frequencyPenalty,
-        presencePenalty: payload.preset?.presencePenalty
+        presencePenalty: payload.preset?.presencePenalty,
+        ...(payload.config ?? {})
       })
     }),
   updateConversation: (conversationId: string, payload: Partial<Conversation>) =>
@@ -231,6 +252,8 @@ export const api = {
       method: "PUT",
       body: JSON.stringify(worldPack)
     }),
+  exportWorldPackPackage: (worldPackId: string, filename: string) =>
+    downloadFile(`/api/worldpacks/${worldPackId}/export?format=zip`, filename),
   deleteWorldPack: (worldPackId: string) =>
     request<{ ok: boolean; deletedId: string }>(`/api/worldpacks/${worldPackId}`, {
       method: "DELETE"

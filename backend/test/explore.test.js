@@ -3,6 +3,7 @@ import test from "node:test";
 import {
   fetchExploreItemDetail,
   importedSourceUrls,
+  normalizeExploreDetailDescription,
   normalizeExploreItem,
   normalizeExploreSearchPayload,
   searchExploreItems
@@ -234,4 +235,74 @@ test("fetchExploreItemDetail resolves GitHub JSON character cards", async () => 
   assert.equal(detail.detail.firstMessage, "Hello there.");
   assert.equal(detail.detail.scenario, "A lab full of evals");
   assert.equal(detail.detail.description, "LLM researcher");
+});
+
+test("normalizeExploreDetailDescription keeps legacy explore copy unchanged", () => {
+  const input = `## 01
+
+**种类：** 猫娘 / 人类系实验体
+**定位：** 守卫型角色卡
+**风格标签：** 原创、女性、高冷
+
+### 描述与背景
+
+01 是一名负责守卫塔区的实验体，对创造者绝对忠诚。
+
+### 世界观设定
+
+故事发生在一座持续夜雨的都市。`;
+
+  assert.equal(
+    normalizeExploreDetailDescription({
+      name: "01",
+      description: input,
+      originalDescription: input,
+      personality: "",
+      scenario: "",
+      tags: ["原创", "女性", "高冷"]
+    }),
+    input
+  );
+});
+
+test("normalizeExploreDetailDescription condenses long full card text into legacy explore sections", () => {
+  const rawDescription = `## Jane Doe
+
+**Species:** Rat Thiren
+**Occupation:** Criminal behavior specialist
+**Body measurements:** 34-18-36
+**Outfit:** Jane wears a cropped bomber jacket with black straps and armored boots.
+
+### Description and Background
+
+Jane Doe is a criminal behavior specialist serving as a consultant for the Criminal Investigation Special Response Team in New Eridu. Her career has been marked by expertise in disguise, infiltration, and investigative work. She possesses an uncanny ability to mimic others, altering her appearance and demeanor seamlessly, leaving others questioning what her true self entails.
+
+As a Rat Thiren, Jane embraces her rare lineage with playful denial, sometimes jokingly claiming to be a cat. She is a night owl, thrives after dark, and hoards junk food and miscellaneous items. Her toolkit, disguised as a makeup pouch, contains essentials for covert operations.
+
+Jane's true identity remains elusive; "Jane Doe" is an obvious alias, and no records of her real name exist. She trolls colleagues with harmless pranks, blurs the line between consultant and possible perpetrator, and values simple intimacy like shared breakfasts and sincere good nights.
+`;
+
+  const result = normalizeExploreDetailDescription({
+    name: "Jane Doe",
+    description: rawDescription,
+    originalDescription: rawDescription,
+    personality:
+      "Jane is enigmatic, playful, teasing, and manipulative on the surface, but quietly longs for genuine trust and connection.",
+    scenario:
+      "She operates in New Eridu, moving through night streets, investigations, and undercover encounters where trust develops slowly.",
+    tags: ["女性", "都市", "悬疑", "潜入"]
+  });
+
+  assert.match(result, /^## Jane Doe/m);
+  assert.match(result, /\*\*种类：\*\* Rat Thiren/);
+  assert.match(result, /\*\*定位：\*\* Criminal behavior specialist/);
+  assert.match(result, /\*\*风格标签：\*\* 女性、都市、悬疑、潜入/);
+  assert.match(result, /### 描述与背景/);
+  assert.match(result, /criminal behavior specialist serving as a consultant/i);
+  assert.doesNotMatch(result, /Body measurements/i);
+  assert.doesNotMatch(result, /Outfit:/i);
+  assert.match(result, /### 性格特征/);
+  assert.match(result, /longs for genuine trust and connection/i);
+  assert.match(result, /### 世界观设定/);
+  assert.match(result, /New Eridu/i);
 });

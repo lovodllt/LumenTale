@@ -10,8 +10,12 @@ import multer from "multer";
 import { JsonStore, now, resolveDefaultUserDataDir } from "./store.js";
 import {
   normalizeCharacter,
+  normalizeConversationConfigTemplate,
+  normalizeConversationContextSettings,
+  normalizeRuntimePresentationConfig,
   normalizeWorldbook,
   normalizeTags,
+  parsePngCharacterCard,
   suggestCharacterTags
 } from "./importers.js";
 import {
@@ -23,7 +27,19 @@ import {
   isExplicitWorldbookPayload,
   normalizeExploreBaseUrl
 } from "./explore.js";
-import { builtinExploreLocalized } from "./explore-localized.js";
+import {
+  exploreLibraryImagesPath,
+  exploreLibraryIndexPath,
+  exploreLibraryCardsPath,
+  getExploreCardDiskPath,
+  getExploreImageDiskPath,
+  readAllExploreCards,
+  readExploreCardRecord,
+  readExploreLibraryIndex,
+  rebuildExploreLibraryIndex
+} from "./explore-library.js";
+import { normalizeImportedCharacterSource } from "./charavault-test-utils.js";
+import { buildWorldPackExportArchive, normalizeImportedWorldPackPayload, parseWorldPackArchive } from "./worldpack-package.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, "..");
@@ -40,6 +56,7 @@ const store = new JsonStore(dataDir, { legacyDataDir: configuredDataDir ? null :
 app.use(cors({ origin: true }));
 app.use(express.json({ limit: "4mb" }));
 app.use("/uploads", express.static(path.join(dataDir, "uploads")));
+app.use("/runtime-frontends", express.static(path.join(dataDir, "runtime-frontends")));
 app.use("/fixtures", express.static(path.join(rootDir, "fixtures")));
 
 const publicProvider = (provider) => ({
@@ -48,14 +65,15 @@ const publicProvider = (provider) => ({
 });
 
 const uploadDir = path.join(dataDir, "uploads");
+const runtimeFrontendDir = path.join(dataDir, "runtime-frontends");
 const exploreCacheDir = path.join(rootDir, "fixtures", "explore-cache");
-const exploreThumbDir = path.join(exploreCacheDir, "thumbs");
-const exploreFullDir = path.join(exploreCacheDir, "full");
-const exploreManifestPath = path.join(exploreCacheDir, "manifest.json");
+const exploreFullDir = exploreLibraryImagesPath;
+const exploreManifestPath = exploreLibraryIndexPath;
 
 const getActivePreset = (data) => data.presets.find((preset) => preset.active) ?? data.presets[0];
 const exploreImageCache = new Map();
-let exploreLocalManifest = {};
+let exploreLocalIndex = { version: 2, cards: [] };
+let exploreIndexMtimeMs = 0;
 const localExploreSourceLabels = {
   "github-st-presets": "ST Presets 角色卡",
   "github-st-worldbooks": "ST Presets 世界书",
@@ -66,20 +84,39 @@ const localExploreSourceTypes = {
   "github-st-worldbooks": "worldbook",
   "github-teknium": "character"
 };
+const collectImportedSourceUrls = (snapshot) => {
+  const urls = new Set();
+  for (const character of snapshot.characters ?? []) {
+    const sourceUrl = String(character?.source?.url ?? "").trim();
+    if (sourceUrl) urls.add(sourceUrl);
+  }
+  for (const worldbook of snapshot.worldbooks ?? []) {
+    const sourceUrl = String(worldbook?.source?.url ?? "").trim();
+    if (sourceUrl) urls.add(sourceUrl);
+  }
+  return urls;
+};
 const sanitizeCharacterTags = (tags = []) => normalizeTags(tags);
+const mergeTagLibrary = (data, tags = []) => {
+  const merged = [...new Set([...(Array.isArray(data.tagLibrary) ? data.tagLibrary : []), ...normalizeTags(tags)])]
+    .sort((a, b) => a.localeCompare(b, "zh-Hans-CN"));
+  const previous = Array.isArray(data.tagLibrary) ? data.tagLibrary : [];
+  const changed =
+    merged.length !== previous.length ||
+    merged.some((tag, index) => tag !== previous[index]);
+  if (changed) {
+    data.tagLibrary = merged;
+  }
+  return changed;
+};
 const clamp = (value, min, max, fallback) => {
   const numeric = Number(value);
   if (Number.isNaN(numeric)) return fallback;
   return Math.min(max, Math.max(min, numeric));
 };
 const normalizeExploreImageVariant = (value) => (value === "full" ? "full" : "thumb");
-const exploreImageDiskPath = (cacheKey, variant) =>
-  path.join(variant === "full" ? exploreFullDir : exploreThumbDir, `${Buffer.from(cacheKey, "utf8").toString("base64url")}.webp`);
 const renderExploreImage = async (buffer, variant) => {
   const pipeline = sharp(buffer, { animated: false }).rotate();
-  if (variant === "thumb") {
-    return pipeline.resize({ width: 220, height: 300, fit: "cover", position: "attention" }).webp({ quality: 68 }).toBuffer();
-  }
   return pipeline.resize({ width: 960, height: 1280, fit: "inside", withoutEnlargement: true }).webp({ quality: 84 }).toBuffer();
 };
 const sendExploreImage = async ({ response, cacheKey, buffer, variant }) => {
@@ -91,7 +128,8 @@ const sendExploreImage = async ({ response, cacheKey, buffer, variant }) => {
     return;
   }
 
-  const diskPath = exploreImageDiskPath(cacheKey, variant);
+  const [source = "", id = ""] = String(cacheKey ?? "").split(":");
+  const diskPath = getExploreImageDiskPath(source, id);
   try {
     const diskBuffer = await fs.readFile(diskPath);
     exploreImageCache.set(cacheKey, diskBuffer);
@@ -219,6 +257,31 @@ const collectReferencedAssetUrls = (data) => {
     if (worldPack.coverUrl?.startsWith("/uploads/")) {
       urls.add(worldPack.coverUrl);
     }
+    for (const runtimeUrl of Object.values(worldPack.runtime?.runtimeAssets ?? {})) {
+      if (String(runtimeUrl || "").startsWith("/uploads/")) {
+        urls.add(runtimeUrl);
+      }
+    }
+    if (worldPack.runtime?.runtimeIntro?.entryHtml?.startsWith("/runtime-frontends/")) {
+      urls.add(worldPack.runtime.runtimeIntro.entryHtml);
+    }
+    if (worldPack.runtime?.runtimeChatRender?.shellEntryHtml?.startsWith("/runtime-frontends/")) {
+      urls.add(worldPack.runtime.runtimeChatRender.shellEntryHtml);
+    }
+  }
+
+  for (const character of data.characters ?? []) {
+    for (const runtimeUrl of Object.values(character.runtime?.runtimeAssets ?? {})) {
+      if (String(runtimeUrl || "").startsWith("/uploads/")) {
+        urls.add(runtimeUrl);
+      }
+    }
+    if (character.runtime?.runtimeIntro?.entryHtml?.startsWith("/runtime-frontends/")) {
+      urls.add(character.runtime.runtimeIntro.entryHtml);
+    }
+    if (character.runtime?.runtimeChatRender?.shellEntryHtml?.startsWith("/runtime-frontends/")) {
+      urls.add(character.runtime.runtimeChatRender.shellEntryHtml);
+    }
   }
 
   for (const conversation of data.conversations ?? []) {
@@ -254,6 +317,43 @@ const removeUploadFile = async (assetUrl) => {
   }
 };
 
+const createAssetRecord = ({ originalName, mimeType, size, url, kind }) => ({
+  id: randomUUID(),
+  name: originalName,
+  displayName: displayNameForUpload(originalName),
+  kind: kind ?? "runtime-asset",
+  mimeType,
+  size,
+  url,
+  createdAt: now()
+});
+
+const writeImportedAsset = async ({ buffer, originalName, mimeType, kind }) => {
+  const ext = extensionByMime[mimeType] ?? (path.extname(originalName).toLowerCase() || "");
+  const fileName = `${randomUUID()}${ext || ""}`;
+  await fs.mkdir(uploadDir, { recursive: true });
+  await fs.writeFile(path.join(uploadDir, fileName), buffer);
+  const url = `/uploads/${fileName}`;
+  return {
+    url,
+    asset: createAssetRecord({
+      originalName,
+      mimeType,
+      size: buffer.byteLength,
+      url,
+      kind
+    })
+  };
+};
+
+const writeImportedFrontendFile = async ({ buffer, originalPath }) => {
+  const ext = path.extname(String(originalPath ?? "index.html")).toLowerCase() || ".html";
+  const fileName = `${randomUUID()}${ext}`;
+  await fs.mkdir(runtimeFrontendDir, { recursive: true });
+  await fs.writeFile(path.join(runtimeFrontendDir, fileName), buffer);
+  return `/runtime-frontends/${fileName}`;
+};
+
 const parseJsonObject = (value) => {
   if (!value) return null;
   try {
@@ -280,8 +380,7 @@ const parseJsonObject = (value) => {
 const clampProbability = (value, fallback = 0.5) => clamp(value, 0, 1, fallback);
 
 const normalizeContextSettings = (value = {}) => ({
-  enableSummary: value?.enableSummary !== false,
-  enableMemory: value?.enableMemory !== false,
+  ...normalizeConversationContextSettings(value),
   summaryStyle: summaryStyleOptions.has(String(value?.summaryStyle ?? "").trim()) ? String(value.summaryStyle).trim() : "balanced",
   memoryMode: memoryModeOptions.has(String(value?.memoryMode ?? "").trim()) ? String(value.memoryMode).trim() : "auto",
   maxMemoryItems: clamp(value?.maxMemoryItems, 1, 12, defaultContextSettings.maxMemoryItems),
@@ -327,6 +426,12 @@ const normalizeConversationMemoryItem = (value = {}) => {
   };
 };
 
+const normalizeConversationRuntimeState = (value = {}) => ({
+  phase: String(value?.phase ?? "").trim() === "chat" ? "chat" : "intro",
+  introResultText: String(value?.introResultText ?? "").trim(),
+  enteredChatAt: String(value?.enteredChatAt ?? "").trim()
+});
+
 const normalizeConversationState = (conversation = {}) => ({
   ...conversation,
   promptPrefix: String(conversation.promptPrefix ?? "").trim(),
@@ -336,101 +441,160 @@ const normalizeConversationState = (conversation = {}) => ({
   memoryItems: Array.isArray(conversation.memoryItems)
     ? conversation.memoryItems.map(normalizeConversationMemoryItem).filter(Boolean)
     : [],
-  contextSettings: normalizeContextSettings(conversation.contextSettings)
+  contextSettings: normalizeContextSettings(conversation.contextSettings),
+  runtimeState: normalizeConversationRuntimeState(conversation.runtimeState)
 });
+
+const buildSystemDefaultConversationConfig = (data) => {
+  const preset = getActivePreset(data);
+  return {
+    customAvatarUrl: "",
+    userAvatarUrl: "",
+    showUserAvatar: false,
+    backgroundUrl: "",
+    presetId: preset?.id ?? "",
+    providerId: preset?.providerId ?? "",
+    model: preset?.model ?? "",
+    temperature: preset?.temperature ?? 0.7,
+    topP: preset?.topP ?? 0.9,
+    maxTokens: preset?.maxTokens ?? 1024,
+    frequencyPenalty: preset?.frequencyPenalty ?? 0,
+    presencePenalty: preset?.presencePenalty ?? 0,
+    promptPrefix: "",
+    promptNotes: "",
+    promptSuffix: "",
+    contextSettings: normalizeContextSettings()
+  };
+};
+
+const resolveConversationConfigTemplate = ({ data, requestBody, character, worldPack, selectedPreset }) => {
+  const systemDefaults = buildSystemDefaultConversationConfig(data);
+  const cardDefaults = normalizeConversationConfigTemplate(
+    worldPack?.defaultConversationConfig ?? character?.defaultConversationConfig
+  );
+  const requestDefaults = normalizeConversationConfigTemplate(requestBody);
+
+  return {
+    ...systemDefaults,
+    ...(cardDefaults ?? {}),
+    ...(selectedPreset
+      ? {
+          presetId: selectedPreset.id ?? "",
+          providerId: selectedPreset.providerId ?? "",
+          model: selectedPreset.model ?? "",
+          temperature: selectedPreset.temperature ?? systemDefaults.temperature,
+          topP: selectedPreset.topP ?? systemDefaults.topP,
+          maxTokens: selectedPreset.maxTokens ?? systemDefaults.maxTokens,
+          frequencyPenalty: selectedPreset.frequencyPenalty ?? systemDefaults.frequencyPenalty,
+          presencePenalty: selectedPreset.presencePenalty ?? systemDefaults.presencePenalty
+        }
+      : {}),
+    ...(requestDefaults ?? {}),
+    contextSettings: normalizeContextSettings({
+      ...(systemDefaults.contextSettings ?? {}),
+      ...(cardDefaults?.contextSettings ?? {}),
+      ...(requestDefaults?.contextSettings ?? {})
+    })
+  };
+};
+
+const hasRuntimePresentationConfig = (value) => Boolean(normalizeRuntimePresentationConfig(value));
 
 const seedExploreManifest = async () => {
   await fs.mkdir(exploreCacheDir, { recursive: true });
   try {
     await fs.access(exploreManifestPath);
   } catch {
-    throw new Error(`缺少探索缓存清单: ${exploreManifestPath}`);
+    throw new Error(`缺少探索缓存索引: ${exploreManifestPath}`);
   }
 };
 
 const loadExploreManifest = async () => {
   await seedExploreManifest();
   try {
-    const raw = await fs.readFile(exploreManifestPath, "utf8");
-    const parsed = JSON.parse(raw);
-    exploreLocalManifest = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+    const stats = await fs.stat(exploreManifestPath);
+    exploreLocalIndex = await readExploreLibraryIndex();
+    exploreIndexMtimeMs = stats.mtimeMs;
   } catch {
-    exploreLocalManifest = {};
+    exploreLocalIndex = { version: 2, cards: [] };
+    exploreIndexMtimeMs = 0;
   }
 };
 
-const decodeManifestExploreKey = (key) => {
-  const [source = "", ...rest] = String(key ?? "").split(":");
-  return {
-    source: source.trim(),
-    id: rest.join(":").trim()
-  };
+const getLatestExploreCardMtimeMs = async () => {
+  try {
+    const files = await fs.readdir(exploreLibraryCardsPath);
+    let latest = 0;
+    for (const file of files) {
+      if (!file.endsWith(".json")) continue;
+      const stats = await fs.stat(path.join(exploreLibraryCardsPath, file));
+      if (stats.mtimeMs > latest) latest = stats.mtimeMs;
+    }
+    return latest;
+  } catch {
+    return 0;
+  }
 };
 
-const getManifestImageUrl = (source, id, variant = "thumb") =>
-  `/api/explore/image/source/${encodeURIComponent(source)}/${encodeURIComponent(id)}?variant=${encodeURIComponent(variant)}`;
-
-const getLocalExploreDiskImagePath = (source, id, variant = "thumb") =>
-  exploreImageDiskPath(`source:${source}:${id}:${normalizeExploreImageVariant(variant)}`, normalizeExploreImageVariant(variant));
-
-const localExploreHasImage = async (source, id, variant = "thumb") => {
+const ensureExploreManifestFresh = async () => {
+  await seedExploreManifest();
   try {
-    await fs.access(getLocalExploreDiskImagePath(source, id, variant));
+    const [manifestStats, latestCardMtimeMs] = await Promise.all([
+      fs.stat(exploreManifestPath),
+      getLatestExploreCardMtimeMs()
+    ]);
+    if (latestCardMtimeMs > manifestStats.mtimeMs) {
+      const cards = await readAllExploreCards();
+      await rebuildExploreLibraryIndex(cards);
+    }
+    const refreshedStats = await fs.stat(exploreManifestPath);
+    if (refreshedStats.mtimeMs !== exploreIndexMtimeMs) {
+      await loadExploreManifest();
+    }
+  } catch {
+    exploreLocalIndex = { version: 2, cards: [] };
+    exploreIndexMtimeMs = 0;
+  }
+};
+
+const getManifestImageUrl = (source, id, variant = "full") =>
+  `/api/explore/image/library/${encodeURIComponent(source)}/${encodeURIComponent(id)}?variant=${encodeURIComponent(variant)}`;
+
+const getLocalExploreDiskImagePath = (source, id) => getExploreImageDiskPath(source, id);
+
+const localExploreHasImage = async (source, id) => {
+  try {
+    await fs.access(getLocalExploreDiskImagePath(source, id));
     return true;
   } catch {
     return false;
   }
 };
 
-const normalizeLocalExploreEntry = async ([key, entry]) => {
-  const { source, id } = decodeManifestExploreKey(key);
-  if (!source || !id || !entry || typeof entry !== "object") return null;
-
-  const thumbnailReady = await localExploreHasImage(source, id, "thumb");
-  const fullReady = await localExploreHasImage(source, id, "full");
-  if (!thumbnailReady) return null;
-  const type = entry.type === "worldbook" ? "worldbook" : localExploreSourceTypes[source] ?? "character";
-  const name = String(entry.name ?? "").trim() || "未命名条目";
-  const description = String(entry.description ?? "").trim();
-  const tags = normalizeTags(entry.tags ?? []).slice(0, 8);
-  const cardSummary = String(entry.cardSummary ?? "").trim() || extractBackgroundSummary(description, 92);
-
-  return {
-    key,
-    source,
-    id,
-    sourceLabel: String(entry.sourceLabel ?? "").trim() || localExploreSourceLabels[source] || source,
-    type,
-    name,
-    author: String(entry.author ?? "").trim(),
-    description,
-    originalDescription: String(entry.originalDescription ?? "").trim(),
-    tags,
-    adult: entry.adult === true,
-    warnings: Array.isArray(entry.warnings) ? entry.warnings.map((value) => String(value).trim()).filter(Boolean) : [],
-    license: String(entry.license ?? "").trim(),
-    sourceUrl: String(entry.sourceUrl ?? "").trim(),
-    cardName: String(entry.cardName ?? "").trim() || buildExploreCardName(name),
-    cardSummary: cardSummary || (type === "worldbook" ? "世界书设定预览，点开查看完整内容。" : "角色设定预览，点开查看完整内容。"),
-    thumbnailUrl: thumbnailReady ? getManifestImageUrl(source, id, "thumb") : "",
-    imageUrl: fullReady ? getManifestImageUrl(source, id, "full") : thumbnailReady ? getManifestImageUrl(source, id, "thumb") : ""
-  };
-};
-
 const getLocalExploreEntries = async () => {
-  const normalized = await Promise.all(Object.entries(exploreLocalManifest).map(normalizeLocalExploreEntry));
-  return normalized.filter(Boolean);
+  await ensureExploreManifestFresh();
+  return Array.isArray(exploreLocalIndex.cards) ? exploreLocalIndex.cards : [];
 };
 
 const getLocalExploreEntry = async (source, id) => {
-  const key = getExploreTranslationKey(source, id);
-  const entry = exploreLocalManifest[key];
-  if (!entry) return null;
-  return normalizeLocalExploreEntry([key, entry]);
+  await ensureExploreManifestFresh();
+  const indexEntry = (exploreLocalIndex.cards ?? []).find((card) => card.source === source && card.id === id);
+  if (!indexEntry) return null;
+  const card = await readExploreCardRecord(source, id);
+  return {
+    ...indexEntry,
+    ...card,
+    imageUrl: getManifestImageUrl(source, id, "full"),
+    thumbnailUrl: getManifestImageUrl(source, id, "full"),
+    cardSummary: indexEntry.cardSummary || extractBackgroundSummary(card.description, 92)
+  };
 };
 
-const buildLocalExploreItem = (snapshot, entry) => ({
+const buildLocalExploreItem = (snapshot, entry) => {
+  const importedSourceUrls = collectImportedSourceUrls(snapshot);
+  return ({
   id: entry.id,
+  uid: entry.uid,
   source: entry.source,
   sourceLabel: entry.sourceLabel,
   type: entry.type,
@@ -447,22 +611,32 @@ const buildLocalExploreItem = (snapshot, entry) => ({
   warnings: entry.warnings,
   license: entry.license,
   sourceUrl: entry.sourceUrl,
-  imported: false
+  imported: importedSourceUrls.has(String(entry.sourceUrl ?? "").trim())
 });
+};
 
-const searchLocalExploreEntries = async (snapshot, { query = "", source = "all", page = 1, perPage = 24, selectedTags = [] }) => {
+const searchLocalExploreEntries = async (snapshot, { query = "", source = "all", page = 1, perPage = 24, selectedTags = [], excludedTags = [] }) => {
   const entries = await getLocalExploreEntries();
   const normalizedQuery = String(query ?? "").trim().toLowerCase();
   const requiredTags = normalizeTags(selectedTags).map((tag) => tag.toLowerCase());
-  const filtered = entries.filter((entry) => {
-    if (source !== "all" && entry.source !== source) return false;
+  const blockedTags = normalizeTags(excludedTags).map((tag) => tag.toLowerCase());
+  const filtered = [];
+
+  for (const entry of entries) {
+    if (source !== "all" && entry.source !== source) continue;
+    const haystackTags = entry.tags.map((tag) => tag.toLowerCase());
     if (requiredTags.length > 0) {
-      const haystackTags = entry.tags.map((tag) => tag.toLowerCase());
       if (!requiredTags.every((tag) => haystackTags.includes(tag))) {
-        return false;
+        continue;
       }
     }
-    if (!normalizedQuery) return true;
+    if (blockedTags.length > 0 && blockedTags.some((tag) => haystackTags.includes(tag))) {
+      continue;
+    }
+    if (!normalizedQuery) {
+      filtered.push(entry);
+      continue;
+    }
 
     const haystack = [
       entry.name,
@@ -475,8 +649,10 @@ const searchLocalExploreEntries = async (snapshot, { query = "", source = "all",
     ]
       .join("\n")
       .toLowerCase();
-    return haystack.includes(normalizedQuery);
-  });
+    if (haystack.includes(normalizedQuery)) {
+      filtered.push(entry);
+    }
+  }
 
   filtered.sort((left, right) => left.name.localeCompare(right.name, "zh-Hans-CN"));
   const total = filtered.length;
@@ -520,8 +696,68 @@ const getLocalExploreDetail = async (snapshot, source, id) => {
       firstMessage: String(entry.firstMessage ?? "").trim(),
       personality: String(entry.personality ?? "").trim(),
       scenario: String(entry.scenario ?? "").trim()
+    },
+    localEntry: entry
+  };
+};
+
+const loadLocalExploreImportPayload = async (entry) => {
+  if (!entry || typeof entry !== "object") return null;
+  const payload = {
+    spec: "explore-library-v2",
+    name: entry.name,
+    description: entry.originalDescription || entry.description,
+    personality: entry.personality,
+    scenario: entry.scenario,
+    first_mes: entry.firstMessage,
+    tags: entry.tags
+  };
+  return {
+    item: {
+      name: entry.name,
+      imageUrl: entry.imageUrl,
+      thumbnailUrl: entry.thumbnailUrl
+    },
+    detail: payload,
+    cardBuffer: null,
+    cardContentType: "image/webp",
+    downloadUrl: entry.downloadUrl || entry.sourceUrl || "",
+    sourceInfo: {
+      name: entry.sourceLabel || entry.source,
+      url: entry.sourceUrl,
+      license: entry.license || undefined
     }
   };
+};
+
+const loadExploreImportPayloadWithFallback = async ({ entry, source, id }) => {
+  const localPayload = await loadLocalExploreImportPayload(entry);
+  const localDownloadUrl = String(localPayload?.downloadUrl ?? "").trim();
+
+  if (localDownloadUrl) {
+    try {
+      const cardResponse = await fetchWithTimeout(localDownloadUrl, {}, 15000);
+      if (cardResponse.ok) {
+        const contentType = String(cardResponse.headers.get("content-type") ?? "").trim();
+        const cardBuffer = Buffer.from(await cardResponse.arrayBuffer());
+        return {
+          ...localPayload,
+          cardBuffer,
+          cardContentType: contentType
+        };
+      }
+    } catch {}
+  }
+
+  if (localPayload) {
+    return localPayload;
+  }
+
+  return fetchExploreImportPayload({
+    baseUrl: exploreBaseUrl,
+    source,
+    id
+  });
 };
 
 const hasLocalizedChineseText = (value) => {
@@ -626,9 +862,6 @@ const buildFallbackExploreDescription = (detail) => {
   if (detail?.detail?.personality) {
     parts.push("人物性格信息已经收录，导入后可以继续精修语气和设定。");
   }
-  if (detail?.detail?.firstMessage) {
-    parts.push("附带开场白，可以直接作为新对话的起点。");
-  }
   return parts.join("");
 };
 
@@ -648,7 +881,15 @@ const mergeExploreTranslation = (detail, translated = {}) => ({
   ...detail,
   item: {
     ...detail.item,
-    name: translated.name ? String(translated.name).trim() : detail.item.name
+    name: translated.name ? String(translated.name).trim() : detail.item.name,
+    cardName: translated.name ? buildExploreCardName(String(translated.name).trim()) : detail.item.cardName,
+    description: translated.description ? String(translated.description).trim() : detail.item.description,
+    originalDescription: translated.originalDescription
+      ? String(translated.originalDescription).trim()
+      : detail.item.originalDescription,
+    firstMessage: translated.firstMessage ? String(translated.firstMessage).trim() : detail.item.firstMessage,
+    personality: translated.personality ? String(translated.personality).trim() : detail.item.personality,
+    scenario: translated.scenario ? String(translated.scenario).trim() : detail.item.scenario
   },
   detail: {
     ...detail.detail,
@@ -659,44 +900,52 @@ const mergeExploreTranslation = (detail, translated = {}) => ({
   }
 });
 
-const getStoredExploreTranslation = (data, source, id) =>
-  exploreLocalManifest[getExploreTranslationKey(source, id)] ?? builtinExploreLocalized[getExploreTranslationKey(source, id)] ?? null;
+const getStoredExploreTranslation = async (data, source, id) => {
+  await ensureExploreManifestFresh();
+  const localStored = null;
+  if (hasUsableStoredExploreTranslation(localStored)) {
+    return localStored;
+  }
+  return localStored ?? null;
+};
 
-const applyExploreLocalization = (data, detail) => {
+const applyExploreLocalization = async (data, detail) => {
   let localized = detail;
-  const stored = getStoredExploreTranslation(data, detail.item.source, detail.item.id);
+  const stored = await getStoredExploreTranslation(data, detail.item.source, detail.item.id);
   if (hasUsableStoredExploreTranslation(stored)) {
     localized = mergeExploreTranslation(localized, stored);
   }
   return localized;
 };
 
-const localizeExploreSearchItems = (data, items = []) =>
-  items.map((item) => {
-    const stored = getStoredExploreTranslation(data, item.source, item.id);
-    const translated = hasUsableStoredExploreTranslation(stored) ? stored : null;
-    const localizedDescription = translated?.description ? String(translated.description).trim() : item.description;
-    const cardSummary = hasCjkText(localizedDescription)
-      ? extractBackgroundSummary(localizedDescription, 92)
-      : item.type === "worldbook"
-        ? "世界书设定预览，点开查看完整内容。"
-        : "角色设定预览，点开查看完整内容。";
-    const cardName = translated?.name ? buildExploreCardName(translated.name) : buildExploreCardName(item.name);
-    if (!translated) {
+const localizeExploreSearchItems = async (data, items = []) =>
+  Promise.all(
+    items.map(async (item) => {
+      const stored = await getStoredExploreTranslation(data, item.source, item.id);
+      const translated = hasUsableStoredExploreTranslation(stored) ? stored : null;
+      const localizedDescription = translated?.description ? String(translated.description).trim() : item.description;
+      const cardSummary = hasCjkText(localizedDescription)
+        ? extractBackgroundSummary(localizedDescription, 92)
+        : item.type === "worldbook"
+          ? "世界书设定预览，点开查看完整内容。"
+          : "角色设定预览，点开查看完整内容。";
+      const cardName = translated?.name ? buildExploreCardName(translated.name) : buildExploreCardName(item.name);
+      if (!translated) {
+        return {
+          ...item,
+          cardName,
+          cardSummary
+        };
+      }
       return {
         ...item,
+        name: translated.name ? String(translated.name).trim() : item.name,
         cardName,
+        description: localizedDescription,
         cardSummary
       };
-    }
-    return {
-      ...item,
-      name: translated.name ? String(translated.name).trim() : item.name,
-      cardName,
-      description: localizedDescription,
-      cardSummary
-    };
-  });
+    })
+  );
 
 const buildPromptContext = (data, character, conversation, options = {}) => {
   const normalizedConversation = normalizeConversationState(conversation);
@@ -924,6 +1173,8 @@ const exportCharacterPayload = (data, character) => ({
     firstMessage: character.firstMessage,
     exampleDialog: character.exampleDialog
   },
+  defaultConversationConfig: character.defaultConversationConfig ?? undefined,
+  runtime: character.runtime ?? undefined,
   presets: buildExportPresetsForProvider(data, "", "本地模型"),
   source: character.source ?? null,
   exportedAt: now(),
@@ -986,6 +1237,7 @@ const exportConversationPayload = (data, conversation) => {
       usage: message.usage
     })),
     summary: normalizedConversation.summary,
+    runtimeState: normalizedConversation.runtimeState,
     memoryItems: normalizedConversation.memoryItems ?? [],
     contextSettings: normalizedConversation.contextSettings ?? normalizeContextSettings(),
     createdAt: normalizedConversation.createdAt,
@@ -1087,6 +1339,8 @@ const materializeWorldPackForImport = (payload, worldbookIds, fallbackPresetId =
   worldbookIds,
   presetId: payload.presetId ?? fallbackPresetId,
   openingScene: payload.openingScene ?? payload.intro ?? "",
+  defaultConversationConfig: normalizeConversationConfigTemplate(payload.defaultConversationConfig),
+  runtime: normalizeRuntimePresentationConfig(payload.runtime),
   source: payload.source,
   createdAt: now(),
   updatedAt: now()
@@ -1725,10 +1979,13 @@ app.post("/api/characters", async (request, response) => {
       exampleDialog: request.body.exampleDialog ?? "",
       tags: sanitizeCharacterTags(request.body.tags ?? []),
       avatarColor: request.body.avatarColor ?? "#8fb8c9",
+      defaultConversationConfig: normalizeConversationConfigTemplate(request.body.defaultConversationConfig),
+      runtime: normalizeRuntimePresentationConfig(request.body.runtime),
       createdAt: now(),
       updatedAt: now()
     };
     data.characters.unshift(character);
+    mergeTagLibrary(data, character.tags);
     return character;
   });
   response.status(201).json(created);
@@ -1741,7 +1998,14 @@ app.put("/api/characters/:id", async (request, response) => {
     if (request.body.tags) {
       request.body.tags = sanitizeCharacterTags(request.body.tags);
     }
+    if (request.body.runtime !== undefined) {
+      request.body.runtime = normalizeRuntimePresentationConfig(request.body.runtime);
+    }
+    if (request.body.defaultConversationConfig !== undefined) {
+      request.body.defaultConversationConfig = normalizeConversationConfigTemplate(request.body.defaultConversationConfig);
+    }
     Object.assign(character, request.body, { id: character.id, updatedAt: now() });
+    mergeTagLibrary(data, character.tags);
     return character;
   });
 
@@ -1753,13 +2017,14 @@ app.put("/api/characters/:id", async (request, response) => {
 });
 
 app.post("/api/characters/:id/auto-tags", async (request, response) => {
-  const updated = await store.update((data) => {
-    const character = data.characters.find((item) => item.id === request.params.id);
-    if (!character) return null;
-    character.tags = suggestCharacterTags(character).slice(0, 6);
-    character.updatedAt = now();
-    return character;
-  });
+    const updated = await store.update((data) => {
+      const character = data.characters.find((item) => item.id === request.params.id);
+      if (!character) return null;
+      character.tags = suggestCharacterTags(character).slice(0, 6);
+      character.updatedAt = now();
+      mergeTagLibrary(data, character.tags);
+      return character;
+    });
 
   if (!updated) {
     response.status(404).json({ error: "Character not found." });
@@ -1834,8 +2099,20 @@ app.post("/api/import/character", upload.single("file"), async (request, respons
     if (shouldTranslate) {
       character = await maybeTranslateCharacterFields(store.snapshot(), character);
     }
+    const importedSource = normalizeImportedCharacterSource({
+      name: request.body.sourceName,
+      url: request.body.sourceUrl,
+      license: request.body.sourceLicense
+    });
+    if (importedSource) {
+      character = {
+        ...character,
+        source: importedSource
+      };
+    }
     const created = await store.update((data) => {
       data.characters.unshift(character);
+      mergeTagLibrary(data, character.tags);
       return character;
     });
     response.status(201).json(created);
@@ -1874,10 +2151,30 @@ app.post("/api/import/worldbook", upload.single("file"), async (request, respons
 
 app.post("/api/import/worldpack", upload.single("file"), async (request, response) => {
   try {
-    const payload = readUploadedJson(request, "worldpack");
+    if (!request.file) {
+      throw new Error("No worldpack uploaded.");
+    }
+    const lowerName = String(request.file.originalname ?? "").toLowerCase();
+    const isZipImport =
+      request.file.mimetype === "application/zip" ||
+      request.file.mimetype === "application/x-zip-compressed" ||
+      lowerName.endsWith(".zip");
+    const parsedImport = isZipImport
+      ? await parseWorldPackArchive(request.file.buffer)
+      : { payload: readUploadedJson(request, "worldpack"), assets: new Map() };
+    const { payload, importedAssets } = await normalizeImportedWorldPackPayload({
+      payload: parsedImport.payload,
+      assetMap: parsedImport.assets,
+      normalizeRuntimePresentationConfig,
+      persistAsset: ({ buffer, originalName, mimeType, kind }) =>
+        writeImportedAsset({ buffer, originalName, mimeType, kind }),
+      persistFrontendFile: ({ buffer, originalPath }) =>
+        writeImportedFrontendFile({ buffer, originalPath })
+    });
     const created = await store.update((data) => {
       data.worldbooks ??= [];
       data.worldPacks ??= [];
+      data.assets ??= [];
 
       const importedBooks = Array.isArray(payload.worldbooks) ? payload.worldbooks : [];
       const createdBooks = importedBooks.map((bookPayload) => materializeWorldbookForImport(bookPayload));
@@ -1893,6 +2190,10 @@ app.post("/api/import/worldpack", upload.single("file"), async (request, respons
       const activePreset = getActivePreset(data);
       const worldPack = materializeWorldPackForImport(payload, worldbookIds, activePreset?.id ?? "");
       data.worldPacks.unshift(worldPack);
+      mergeTagLibrary(data, worldPack.tags);
+      for (const asset of importedAssets) {
+        data.assets.unshift(asset);
+      }
       return worldPack;
     });
     response.status(201).json(created);
@@ -1919,10 +2220,13 @@ app.post("/api/worldpacks", async (request, response) => {
       worldbookIds: request.body.worldbookIds ?? [],
       presetId: request.body.presetId ?? "",
       openingScene: request.body.openingScene ?? "",
+      defaultConversationConfig: normalizeConversationConfigTemplate(request.body.defaultConversationConfig),
+      runtime: normalizeRuntimePresentationConfig(request.body.runtime),
       createdAt: now(),
       updatedAt: now()
     };
     data.worldPacks.unshift(worldPack);
+    mergeTagLibrary(data, worldPack.tags);
     return worldPack;
   });
   response.status(201).json(created);
@@ -1932,7 +2236,14 @@ app.put("/api/worldpacks/:id", async (request, response) => {
   const updated = await store.update((data) => {
     const worldPack = data.worldPacks?.find((item) => item.id === request.params.id);
     if (!worldPack) return null;
+    if (request.body.runtime !== undefined) {
+      request.body.runtime = normalizeRuntimePresentationConfig(request.body.runtime);
+    }
+    if (request.body.defaultConversationConfig !== undefined) {
+      request.body.defaultConversationConfig = normalizeConversationConfigTemplate(request.body.defaultConversationConfig);
+    }
     Object.assign(worldPack, request.body, { id: worldPack.id, updatedAt: now() });
+    mergeTagLibrary(data, worldPack.tags);
     return worldPack;
   });
 
@@ -1950,13 +2261,33 @@ app.get("/api/worldpacks/:id/export", (request, response) => {
     response.status(404).json({ error: "WorldPack not found." });
     return;
   }
-  response.setHeader(
-    "content-disposition",
-    `attachment; filename="${encodeURIComponent(worldPack.name)}.worldpack.json"`
-  );
-  response.json({
+  const exportAsZip = String(request.query.format ?? "").trim().toLowerCase() === "zip";
+  const payload = {
     ...worldPack,
+    defaultConversationConfig: worldPack.defaultConversationConfig ?? undefined,
+    runtime: worldPack.runtime ?? undefined,
     worldbooks: data.worldbooks.filter((book) => worldPack.worldbookIds.includes(book.id))
+  };
+
+  if (!exportAsZip) {
+    response.setHeader(
+      "content-disposition",
+      `attachment; filename="${encodeURIComponent(worldPack.name)}.worldpack.json"`
+    );
+    response.json(payload);
+    return;
+  }
+
+  void (async () => {
+    const archiveBuffer = await buildWorldPackExportArchive({ payload, uploadDir });
+    response.setHeader("content-type", "application/zip");
+    response.setHeader(
+      "content-disposition",
+      `attachment; filename="${encodeURIComponent(worldPack.name)}.worldpack.zip"`
+    );
+    response.send(archiveBuffer);
+  })().catch((error) => {
+    response.status(500).json({ error: error.message ?? "世界包导出失败。" });
   });
 });
 
@@ -2074,6 +2405,7 @@ app.post("/api/import/conversation", upload.single("file"), async (request, resp
         promptSuffix: String(payload.conversationConfig?.promptSuffix ?? "").trim(),
         messages,
         summary: normalizeImportedConversationSummary(payload.summary),
+        runtimeState: normalizeConversationRuntimeState(payload.runtimeState),
         memoryItems: normalizeImportedConversationMemoryItems(payload.memoryItems),
         contextSettings: normalizeContextSettings(payload.contextSettings),
         createdAt: String(payload.createdAt ?? now()),
@@ -2179,7 +2511,17 @@ app.post("/api/conversations", async (request, response) => {
   const selectedPreset =
     data.presets.find((preset) => preset.id === String(request.body.presetId ?? "").trim()) ??
     activePreset;
+  const runtime = worldPack?.runtime ?? character?.runtime;
+  const hasRuntimeIntro =
+    runtime?.runtimeIntro?.enabled === true && Boolean(String(runtime?.runtimeIntro?.entryHtml ?? "").trim());
   const starterMessage = character?.firstMessage || worldPack?.openingScene || "";
+  const resolvedConfig = resolveConversationConfigTemplate({
+    data,
+    requestBody: request.body,
+    character,
+    worldPack,
+    selectedPreset
+  });
 
   const created = await store.update((mutable) => {
       const conversation = {
@@ -2187,24 +2529,29 @@ app.post("/api/conversations", async (request, response) => {
         title: request.body.title || (character ? `与${character.name}的新聊天` : worldPack?.name ?? "新世界会话"),
       characterId,
       worldPackId,
-      customAvatarUrl: request.body.customAvatarUrl ?? "",
-      userAvatarUrl: request.body.userAvatarUrl ?? "",
-      showUserAvatar: request.body.showUserAvatar ?? false,
-      backgroundUrl: request.body.backgroundUrl ?? "",
-      presetId: request.body.presetId ?? selectedPreset?.id ?? "",
-      providerId: request.body.providerId ?? selectedPreset?.providerId ?? "",
-      model: request.body.model ?? selectedPreset?.model ?? "",
-      temperature: request.body.temperature ?? selectedPreset?.temperature ?? 0.7,
-      topP: request.body.topP ?? selectedPreset?.topP ?? 0.9,
-      maxTokens: request.body.maxTokens ?? selectedPreset?.maxTokens ?? 1024,
-      frequencyPenalty: request.body.frequencyPenalty ?? selectedPreset?.frequencyPenalty ?? 0,
-      presencePenalty: request.body.presencePenalty ?? selectedPreset?.presencePenalty ?? 0,
-      promptPrefix: request.body.promptPrefix ?? "",
-      promptNotes: request.body.promptNotes ?? "",
-      promptSuffix: request.body.promptSuffix ?? "",
+      customAvatarUrl: resolvedConfig.customAvatarUrl ?? "",
+      userAvatarUrl: resolvedConfig.userAvatarUrl ?? "",
+      showUserAvatar: resolvedConfig.showUserAvatar === true,
+      backgroundUrl: resolvedConfig.backgroundUrl ?? "",
+      presetId: resolvedConfig.presetId ?? "",
+      providerId: resolvedConfig.providerId ?? "",
+      model: resolvedConfig.model ?? "",
+      temperature: resolvedConfig.temperature ?? 0.7,
+      topP: resolvedConfig.topP ?? 0.9,
+      maxTokens: resolvedConfig.maxTokens ?? 1024,
+      frequencyPenalty: resolvedConfig.frequencyPenalty ?? 0,
+      presencePenalty: resolvedConfig.presencePenalty ?? 0,
+      promptPrefix: resolvedConfig.promptPrefix ?? "",
+      promptNotes: resolvedConfig.promptNotes ?? "",
+      promptSuffix: resolvedConfig.promptSuffix ?? "",
       summary: undefined,
+      runtimeState: {
+        phase: hasRuntimeIntro ? "intro" : "chat",
+        introResultText: "",
+        enteredChatAt: hasRuntimeIntro ? "" : now()
+      },
       memoryItems: [],
-      contextSettings: normalizeContextSettings(request.body.contextSettings),
+      contextSettings: normalizeContextSettings(resolvedConfig.contextSettings),
       messages: starterMessage
         ? [
             {
@@ -2284,6 +2631,15 @@ app.patch("/api/conversations/:id", async (request, response) => {
     }
     if (request.body.summary !== undefined) {
       normalizedConversation.summary = normalizeConversationSummary(request.body.summary);
+    }
+    if (request.body.runtimeState !== undefined) {
+      normalizedConversation.runtimeState = normalizeConversationRuntimeState({
+        ...(normalizedConversation.runtimeState ?? {}),
+        ...(request.body.runtimeState ?? {})
+      });
+      if (normalizedConversation.runtimeState.phase === "chat" && !normalizedConversation.runtimeState.enteredChatAt) {
+        normalizedConversation.runtimeState.enteredChatAt = now();
+      }
     }
     normalizedConversation.updatedAt = now();
     Object.assign(conversation, normalizedConversation);
@@ -2575,8 +2931,19 @@ app.get("/api/explore/search", async (request, response) => {
       source: String(request.query.source ?? "all"),
       page: Number(request.query.page ?? 1),
       perPage: Number(request.query.perPage ?? request.query.per_page ?? 24),
-      selectedTags: normalizeTags(String(request.query.tags ?? ""))
+      selectedTags: normalizeTags(String(request.query.tags ?? "")),
+      excludedTags: normalizeTags(String(request.query.excludeTags ?? ""))
     });
+    const discoveredTags = [
+      ...(result.availableTags ?? []),
+      ...(result.items ?? []).flatMap((item) => item.tags ?? [])
+    ];
+    if (discoveredTags.length > 0) {
+      await store.update((data) => {
+        const changed = mergeTagLibrary(data, discoveredTags);
+        return changed ? true : null;
+      });
+    }
     response.json(result);
   } catch (error) {
     response.status(400).json({ error: error.message ?? "探索搜索失败。" });
@@ -2585,7 +2952,18 @@ app.get("/api/explore/search", async (request, response) => {
 
 app.get("/api/explore/items/:source/:id", async (request, response) => {
   try {
-    response.json(await getLocalExploreDetail(store.snapshot(), request.params.source, request.params.id));
+    const snapshot = store.snapshot();
+    const detail = await applyExploreLocalization(
+      snapshot,
+      await getLocalExploreDetail(snapshot, request.params.source, request.params.id)
+    );
+    if (detail?.item?.tags?.length) {
+      await store.update((data) => {
+        const changed = mergeTagLibrary(data, detail.item.tags);
+        return changed ? true : null;
+      });
+    }
+    response.json(detail);
   } catch (error) {
     response.status(400).json({ error: error.message ?? "读取探索详情失败。" });
   }
@@ -2600,21 +2978,25 @@ app.get("/api/explore/image/remote/:hash", async (request, response) => {
 });
 
 app.get("/api/explore/image/source/:source/:id", async (request, response) => {
-  const variant = normalizeExploreImageVariant(String(request.query.variant ?? "thumb"));
   try {
     const source = request.params.source;
     const id = request.params.id;
-    const diskPath = getLocalExploreDiskImagePath(source, id, variant);
-    let buffer;
-    try {
-      buffer = await fs.readFile(diskPath);
-    } catch (error) {
-      if (variant === "full") {
-        buffer = await fs.readFile(getLocalExploreDiskImagePath(source, id, "thumb"));
-      } else {
-        throw error;
-      }
-    }
+    const diskPath = getLocalExploreDiskImagePath(source, id);
+    const buffer = await fs.readFile(diskPath);
+    response.setHeader("cache-control", "public, max-age=1800");
+    response.setHeader("content-type", "image/webp");
+    response.send(buffer);
+  } catch {
+    response.status(404).end();
+  }
+});
+
+app.get("/api/explore/image/library/:source/:id", async (request, response) => {
+  try {
+    const source = request.params.source;
+    const id = request.params.id;
+    const diskPath = getLocalExploreDiskImagePath(source, id);
+    const buffer = await fs.readFile(diskPath);
     response.setHeader("cache-control", "public, max-age=1800");
     response.setHeader("content-type", "image/webp");
     response.send(buffer);
@@ -2629,8 +3011,8 @@ app.post("/api/explore/items/:source/:id/import", async (request, response) => {
     const id = request.params.id;
     const snapshot = store.snapshot();
     const detail = await getLocalExploreDetail(snapshot, source, id);
-    const explorePayload = await fetchExploreImportPayload({
-      baseUrl: exploreBaseUrl,
+    const explorePayload = await loadExploreImportPayloadWithFallback({
+      entry: detail.localEntry,
       source,
       id
     });
@@ -2684,34 +3066,46 @@ app.post("/api/explore/items/:source/:id/import", async (request, response) => {
       );
     }
 
+    const characterPayload = {
+      spec:
+        explorePayload.detail?.spec ??
+        explorePayload.detail?.definition?.spec ??
+        explorePayload.detail?.data?.spec ??
+        undefined,
+      ...(explorePayload.detail?.definition ?? explorePayload.detail?.data ?? explorePayload.detail ?? {}),
+      name: explorePayload.item?.name || detail.item.name,
+      description:
+        explorePayload.detail?.description ??
+        explorePayload.detail?.definition?.description ??
+        explorePayload.detail?.data?.description ??
+        detail.detail.description,
+      first_mes:
+        explorePayload.detail?.first_mes ??
+        explorePayload.detail?.firstMessage ??
+        explorePayload.detail?.definition?.first_mes ??
+        explorePayload.detail?.data?.first_mes ??
+        detail.detail.firstMessage,
+      personality:
+        explorePayload.detail?.personality ??
+        explorePayload.detail?.definition?.personality ??
+        explorePayload.detail?.data?.personality ??
+        detail.detail.personality,
+      scenario:
+        explorePayload.detail?.scenario ??
+        explorePayload.detail?.definition?.scenario ??
+        explorePayload.detail?.data?.scenario ??
+        detail.detail.scenario,
+      creator_notes:
+        explorePayload.detail?.creator_notes ??
+        detail.item.author ??
+        detail.item.sourceLabel ??
+        "",
+      tags: detail.item.tags
+    };
+
     const character = {
-      ...normalizeCharacter({
-        ...(explorePayload.detail?.definition ?? explorePayload.detail?.data ?? explorePayload.detail ?? {}),
+      ...normalizeCharacter(characterPayload),
         name: explorePayload.item?.name || detail.item.name,
-        description: detail.detail.description,
-        first_mes:
-          explorePayload.detail?.first_mes ??
-          explorePayload.detail?.firstMessage ??
-          explorePayload.detail?.definition?.first_mes ??
-          explorePayload.detail?.data?.first_mes ??
-          detail.detail.firstMessage,
-        personality:
-          explorePayload.detail?.personality ??
-          explorePayload.detail?.definition?.personality ??
-          explorePayload.detail?.data?.personality ??
-          detail.detail.personality,
-        scenario:
-          explorePayload.detail?.scenario ??
-          explorePayload.detail?.definition?.scenario ??
-          explorePayload.detail?.data?.scenario ??
-          detail.detail.scenario,
-        creator_notes:
-          explorePayload.detail?.creator_notes ??
-          detail.item.author ??
-          detail.item.sourceLabel ??
-          "",
-        tags: detail.item.tags
-      }),
       source: {
         name: detail.item.sourceLabel || detail.item.source,
         url: sourceUrl,

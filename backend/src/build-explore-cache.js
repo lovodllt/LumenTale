@@ -9,6 +9,7 @@ import {
   searchExploreItems
 } from "./explore.js";
 import { dedupePreviewEntries, finalizePreviewTags } from "./explore-cache.js";
+import { normalizeExploreOriginalFileName, normalizeExploreThumbFileName } from "./explore-library.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, "..");
@@ -19,10 +20,12 @@ const manifestPath = path.join(dataDir, "manifest.json");
 const characterSources = builtinExploreSources.filter((source) => source.type === "character");
 
 const normalizeExploreImageVariant = (value) => (value === "full" ? "full" : "thumb");
-const exploreImageDiskPath = (cacheKey, variant) =>
+const exploreImageDiskPath = (entry, variant) =>
   path.join(
     normalizeExploreImageVariant(variant) === "full" ? fullDir : thumbDir,
-    `${Buffer.from(cacheKey, "utf8").toString("base64url")}.webp`
+    normalizeExploreImageVariant(variant) === "full"
+      ? normalizeExploreOriginalFileName(entry.source, entry.id)
+      : normalizeExploreThumbFileName(entry.source, entry.id)
   );
 
 const renderExploreImage = async (buffer, variant) => {
@@ -216,10 +219,8 @@ const main = async () => {
   let skippedCount = 0;
 
   await runWithConcurrency(finalized, 3, async (entry, index) => {
-    const thumbKey = `source:${entry.source}:${entry.id}:thumb`;
-    const fullKey = `source:${entry.source}:${entry.id}:full`;
-    const thumbPath = exploreImageDiskPath(thumbKey, "thumb");
-    const fullPath = exploreImageDiskPath(fullKey, "full");
+    const thumbPath = exploreImageDiskPath(entry, "thumb");
+    const fullPath = exploreImageDiskPath(entry, "full");
     const thumbFile = path.basename(thumbPath);
     const fullFile = path.basename(fullPath);
 

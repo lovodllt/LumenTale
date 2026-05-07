@@ -1,6 +1,23 @@
 import { randomUUID } from "node:crypto";
 import { now } from "./store.js";
 
+const franchiseTagRules = [
+  { tag: "赛马娘", patterns: [/\bumamusume\b|\buma musume\b|\btracen\b|\bhorse girl\b/i] },
+  { tag: "绝区零", patterns: [/\bzenless zone zero\b|\bzzz\b|\bnew eridu\b|\blumina square\b/i] },
+  { tag: "崩坏：星穹铁道", patterns: [/\bhonkai[: ]*star rail\b|\bstar rail\b|\bhsr\b/i] },
+  { tag: "鬼灭之刃", patterns: [/\bdemon slayer\b|\bkimetsu\b|\bhashira\b/i] },
+  { tag: "原神", patterns: [/\bgenshin\b|\bteyvat\b/i] },
+  { tag: "Vocaloid", patterns: [/\bvocaloid\b|\bhatsune miku\b|\bmiku\b/i] }
+];
+
+const tagAliasRules = [
+  { canonical: "赛马娘", patterns: [/^\s*umamusume\s*$/i, /^\s*uma\s*$/i, /^\s*uma musume\s*$/i] },
+  { canonical: "绝区零", patterns: [/^\s*zzz\s*$/i, /^\s*zenless zone zero\s*$/i] },
+  { canonical: "崩坏：星穹铁道", patterns: [/^\s*hsr\s*$/i, /^\s*honkai[: ]*star rail\s*$/i, /^\s*star rail\s*$/i] },
+  { canonical: "鬼灭之刃", patterns: [/^\s*demon slayer\s*$/i, /^\s*kimetsu(?: no yaiba)?\s*$/i] },
+  { canonical: "原神", patterns: [/^\s*genshin\s*$/i, /^\s*genshin impact\s*$/i] }
+];
+
 const inferredTagRules = [
   { tag: "18+", patterns: [/nsfw|adult|explicit|sexual|spicy|smut|erotic|mature/i] },
   { tag: "可爱", patterns: [/cute|sweet|adorable|bubbly|cheerful|playful|soft smile|moe/i] },
@@ -30,11 +47,22 @@ const inferredTagRules = [
 const blockedTags = new Set(["原创", "原创内容"]);
 const contradictoryPairs = [["女性", "男性"]];
 
+const canonicalizeTag = (tag) => {
+  const value = String(tag ?? "").trim();
+  if (!value) return "";
+  for (const rule of tagAliasRules) {
+    if (rule.patterns.some((pattern) => pattern.test(value))) {
+      return rule.canonical;
+    }
+  }
+  return value;
+};
+
 export const normalizeTags = (tags = []) =>
   [...new Set(
     (Array.isArray(tags) ? tags : [tags])
       .flatMap((tag) => String(tag ?? "").split(/[,\u3001\uff0c]/))
-      .map((tag) => tag.trim())
+      .map((tag) => canonicalizeTag(tag))
       .filter((tag) => tag && !blockedTags.has(tag))
   )];
 
@@ -50,6 +78,30 @@ const removeContradictions = (tags = []) => {
     }
   }
   return result;
+};
+
+const inferFranchiseTags = (payload = {}) => {
+  const data = payload.data ?? payload;
+  const searchText = [
+    data.name,
+    data.description,
+    data.personality,
+    data.scenario,
+    data.world_scenario,
+    data.creator_notes,
+    data.first_mes,
+    data.subtitle,
+    ...(Array.isArray(data.tags) ? data.tags : []),
+    ...(Array.isArray(payload.tags) ? payload.tags : [])
+  ]
+    .filter(Boolean)
+    .join("\n");
+
+  const matches = franchiseTagRules
+    .filter(({ patterns }) => patterns.some((pattern) => pattern.test(searchText)))
+    .map(({ tag }) => tag);
+
+  return matches.length > 0 ? ["同人", ...matches] : [];
 };
 
 export const inferDescriptiveTags = (payload = {}) => {
@@ -75,10 +127,11 @@ export const inferDescriptiveTags = (payload = {}) => {
 export const suggestCharacterTags = (payload = {}) => {
   const data = payload.data ?? payload;
   const rawTags = normalizeTags(data.tags ?? payload.tags ?? []);
+  const franchiseTags = inferFranchiseTags(payload);
   const inferred = inferDescriptiveTags(payload).filter(
     (tag) => !["女性", "男性"].includes(tag) || !rawTags.some((raw) => raw.includes(tag))
   );
-  return clampTags(removeContradictions([...inferred, ...rawTags]));
+  return clampTags(removeContradictions([...franchiseTags, ...inferred, ...rawTags]));
 };
 
 const decodeBase64Json = (value) => {
@@ -160,7 +213,7 @@ export const normalizeCharacter = (payload) => {
   return {
     id: randomUUID(),
     name,
-    subtitle: data.creator_notes ?? data.subtitle ?? "",
+    subtitle: "",
     description: data.description ?? "",
     personality: data.personality ?? "",
     scenario: data.scenario ?? data.world_scenario ?? "",
@@ -174,6 +227,8 @@ export const normalizeCharacter = (payload) => {
       ...suggestCharacterTags(payload)
     ]),
     avatarColor: "#8fb8c9",
+    defaultConversationConfig: normalizeConversationConfigTemplate(data.defaultConversationConfig ?? payload.defaultConversationConfig),
+    runtime: normalizeRuntimePresentationConfig(data.runtime ?? payload.runtime),
     sourceFormat: payload.spec ?? data.spec ?? "json",
     createdAt: now(),
     updatedAt: now()
@@ -181,6 +236,155 @@ export const normalizeCharacter = (payload) => {
 };
 
 const cleanText = (value) => (typeof value === "string" ? value.trim() : "");
+
+export const normalizeConversationContextSettings = (value = {}) => ({
+  enableSummary: value?.enableSummary !== false,
+  enableMemory: value?.enableMemory !== false,
+  summaryStyle: "balanced",
+  memoryMode: "auto",
+  maxMemoryItems: Math.min(12, Math.max(1, Number(value?.maxMemoryItems) || 6)),
+  targetInputBudget: value?.targetInputBudget === undefined ? undefined : Math.min(12000, Math.max(512, Number(value.targetInputBudget) || 0))
+});
+
+export const normalizeConversationConfigTemplate = (value) => {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+
+  const normalized = {
+    customAvatarUrl: cleanText(value.customAvatarUrl),
+    userAvatarUrl: cleanText(value.userAvatarUrl),
+    showUserAvatar: value.showUserAvatar === true,
+    backgroundUrl: cleanText(value.backgroundUrl),
+    presetId: cleanText(value.presetId),
+    providerId: cleanText(value.providerId),
+    model: cleanText(value.model),
+    temperature: Number.isFinite(Number(value.temperature)) ? Math.min(1, Math.max(0, Number(value.temperature))) : undefined,
+    topP: Number.isFinite(Number(value.topP)) ? Math.min(1, Math.max(0, Number(value.topP))) : undefined,
+    maxTokens: Number.isFinite(Number(value.maxTokens)) ? Math.min(8192, Math.max(64, Number(value.maxTokens))) : undefined,
+    frequencyPenalty: Number.isFinite(Number(value.frequencyPenalty)) ? Math.min(2, Math.max(-2, Number(value.frequencyPenalty))) : undefined,
+    presencePenalty: Number.isFinite(Number(value.presencePenalty)) ? Math.min(2, Math.max(-2, Number(value.presencePenalty))) : undefined,
+    promptPrefix: cleanText(value.promptPrefix),
+    promptNotes: cleanText(value.promptNotes),
+    promptSuffix: cleanText(value.promptSuffix),
+    contextSettings: normalizeConversationContextSettings(value.contextSettings)
+  };
+
+  const hasMeaningfulValue = Object.entries(normalized).some(([key, fieldValue]) => {
+    if (key === "showUserAvatar") return fieldValue === true;
+    if (key === "contextSettings") return Boolean(fieldValue);
+    if (typeof fieldValue === "number") return true;
+    return Boolean(fieldValue);
+  });
+
+  return hasMeaningfulValue ? normalized : undefined;
+};
+
+const normalizeRuntimeStatusItems = (items = []) =>
+  (Array.isArray(items) ? items : [])
+    .map((item) => ({
+      label: cleanText(item?.label),
+      value: cleanText(item?.value)
+    }))
+    .filter((item) => item.label || item.value)
+    .slice(0, 6);
+
+const normalizeRuntimeQuickActions = (items = []) =>
+  (Array.isArray(items) ? items : [])
+    .map((item) => ({
+      id: cleanText(item?.id) || randomUUID(),
+      label: cleanText(item?.label),
+      prompt: cleanText(item?.prompt)
+    }))
+    .filter((item) => item.label)
+    .slice(0, 8);
+
+const normalizeRuntimeIntro = (value = {}) => ({
+  enabled: value?.enabled === true || Boolean(cleanText(value?.entryHtml)),
+  entryHtml: cleanText(value?.entryHtml),
+  title: cleanText(value?.title),
+  resultMode: value?.resultMode === "copy-only" ? "copy-only" : "copy-only"
+});
+
+const normalizeRuntimeChatRender = (value = {}) => ({
+  enabled: value?.enabled === true || Boolean(cleanText(value?.shellEntryHtml)),
+  protocol: value?.protocol === "render-block-v1" ? "render-block-v1" : "render-block-v1",
+  placement: value?.placement === "inline-message" ? "inline-message" : "inline-message",
+  shellEntryHtml: cleanText(value?.shellEntryHtml)
+});
+
+export const normalizeRuntimePresentationConfig = (value) => {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+
+  const runtimeTheme = {
+    tone: ["calm", "vivid", "mystic", "neutral"].includes(String(value.runtimeTheme?.tone ?? ""))
+      ? value.runtimeTheme.tone
+      : "neutral",
+    accentColor: cleanText(value.runtimeTheme?.accentColor),
+    surfaceColor: cleanText(value.runtimeTheme?.surfaceColor),
+    backgroundStyle: ["plain", "image", "gradient"].includes(String(value.runtimeTheme?.backgroundStyle ?? ""))
+      ? value.runtimeTheme.backgroundStyle
+      : "image",
+    textColor: cleanText(value.runtimeTheme?.textColor)
+  };
+
+  const runtimeLayout = {
+    showStageMedia: value.runtimeLayout?.showStageMedia !== false,
+    showPortraitPanel: value.runtimeLayout?.showPortraitPanel !== false,
+    showStatusPanel: value.runtimeLayout?.showStatusPanel !== false,
+    showQuickActions: value.runtimeLayout?.showQuickActions !== false,
+    showAmbientPlayer: value.runtimeLayout?.showAmbientPlayer === true,
+    stageAlignment: value.runtimeLayout?.stageAlignment === "split" ? "split" : "center"
+  };
+
+  const runtimeAssets = {
+    backgroundUrl: cleanText(value.runtimeAssets?.backgroundUrl),
+    stageImageUrl: cleanText(value.runtimeAssets?.stageImageUrl),
+    portraitUrl: cleanText(value.runtimeAssets?.portraitUrl),
+    mapImageUrl: cleanText(value.runtimeAssets?.mapImageUrl),
+    bgmUrl: cleanText(value.runtimeAssets?.bgmUrl),
+    ambientUrl: cleanText(value.runtimeAssets?.ambientUrl)
+  };
+
+  const runtimeContent = {
+    stageTitle: cleanText(value.runtimeContent?.stageTitle),
+    summary: cleanText(value.runtimeContent?.summary),
+    introLabel: cleanText(value.runtimeContent?.introLabel),
+    statusItems: normalizeRuntimeStatusItems(value.runtimeContent?.statusItems),
+    quickActions: normalizeRuntimeQuickActions(value.runtimeContent?.quickActions)
+  };
+  const runtimeIntro = normalizeRuntimeIntro(value.runtimeIntro);
+  const runtimeChatRender = normalizeRuntimeChatRender(value.runtimeChatRender);
+
+  const hasMeaningfulValue =
+    runtimeIntro.enabled ||
+    Boolean(runtimeIntro.entryHtml) ||
+    runtimeChatRender.enabled ||
+    Boolean(runtimeChatRender.shellEntryHtml) ||
+    Object.values(runtimeTheme).some(Boolean) ||
+    Object.values(runtimeAssets).some(Boolean) ||
+    runtimeContent.stageTitle ||
+    runtimeContent.summary ||
+    runtimeContent.introLabel ||
+    runtimeContent.statusItems.length > 0 ||
+    runtimeContent.quickActions.length > 0 ||
+    runtimeLayout.showStageMedia === false ||
+    runtimeLayout.showPortraitPanel === false ||
+    runtimeLayout.showStatusPanel === false ||
+    runtimeLayout.showQuickActions === false ||
+    runtimeLayout.showAmbientPlayer === true ||
+    runtimeLayout.stageAlignment === "split";
+
+  if (!hasMeaningfulValue) return undefined;
+
+  return {
+    runtimeMode: value.runtimeMode === "frontend" ? "frontend" : "template",
+    runtimeIntro,
+    runtimeChatRender,
+    runtimeTheme,
+    runtimeLayout,
+    runtimeAssets,
+    runtimeContent
+  };
+};
 
 const normalizeKeys = (...groups) => {
   const values = groups.flatMap((group) => {

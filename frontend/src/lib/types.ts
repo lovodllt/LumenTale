@@ -13,6 +13,8 @@ export type Character = {
   tags: string[];
   avatarColor: string;
   avatarUrl?: string;
+  defaultConversationConfig?: ConversationConfigTemplate;
+  runtime?: RuntimePresentationConfig;
   source?: SourceInfo;
   createdAt: string;
   updatedAt: string;
@@ -55,9 +57,57 @@ export type WorldPack = {
   worldbookIds: string[];
   presetId: string;
   openingScene: string;
+  defaultConversationConfig?: ConversationConfigTemplate;
+  runtime?: RuntimePresentationConfig;
   source?: SourceInfo;
   createdAt: string;
   updatedAt: string;
+};
+
+export type RuntimePresentationConfig = {
+  runtimeMode?: "template" | "frontend";
+  runtimeIntro?: {
+    enabled?: boolean;
+    entryHtml?: string;
+    title?: string;
+    resultMode?: "copy-only";
+  };
+  runtimeChatRender?: {
+    enabled?: boolean;
+    protocol?: "render-block-v1";
+    placement?: "inline-message";
+    shellEntryHtml?: string;
+  };
+  runtimeTheme?: {
+    tone?: "calm" | "vivid" | "mystic" | "neutral";
+    accentColor?: string;
+    surfaceColor?: string;
+    backgroundStyle?: "plain" | "image" | "gradient";
+    textColor?: string;
+  };
+  runtimeLayout?: {
+    showStageMedia?: boolean;
+    showPortraitPanel?: boolean;
+    showStatusPanel?: boolean;
+    showQuickActions?: boolean;
+    showAmbientPlayer?: boolean;
+    stageAlignment?: "center" | "split";
+  };
+  runtimeAssets?: {
+    backgroundUrl?: string;
+    stageImageUrl?: string;
+    portraitUrl?: string;
+    mapImageUrl?: string;
+    bgmUrl?: string;
+    ambientUrl?: string;
+  };
+  runtimeContent?: {
+    stageTitle?: string;
+    summary?: string;
+    introLabel?: string;
+    statusItems?: Array<{ label: string; value: string }>;
+    quickActions?: Array<{ id: string; label: string; prompt?: string }>;
+  };
 };
 
 export type Message = {
@@ -98,11 +148,35 @@ export type Conversation = {
     updatedAt: string;
     sourceUpToMessageId: string;
   };
+  runtimeState?: {
+    phase: "intro" | "chat";
+    introResultText?: string;
+    enteredChatAt?: string;
+  };
   memoryItems?: ConversationMemoryItem[];
   contextSettings?: ConversationContextSettings;
   messages: Message[];
   createdAt: string;
   updatedAt: string;
+};
+
+export type ConversationConfigTemplate = {
+  customAvatarUrl?: string;
+  userAvatarUrl?: string;
+  showUserAvatar?: boolean;
+  backgroundUrl?: string;
+  presetId?: string;
+  providerId?: string;
+  model?: string;
+  temperature?: number;
+  topP?: number;
+  maxTokens?: number;
+  frequencyPenalty?: number;
+  presencePenalty?: number;
+  promptPrefix?: string;
+  promptNotes?: string;
+  promptSuffix?: string;
+  contextSettings?: ConversationContextSettings;
 };
 
 export type ConversationMemoryItem = {
@@ -173,6 +247,7 @@ export type BootstrapData = {
   worldbooks: Worldbook[];
   worldPacks: WorldPack[];
   conversations: Conversation[];
+  tagLibrary: string[];
   providers: Provider[];
   presets: Preset[];
   assets: Asset[];

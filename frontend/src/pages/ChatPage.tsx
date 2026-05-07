@@ -1,24 +1,16 @@
 import { ChangeEvent, FormEvent, useEffect, useMemo, useRef, useState } from "react";
 import {
-  Bot,
-  Boxes,
-  Check,
   Download,
   Eye,
-  Import,
   ImagePlus,
   LoaderCircle,
   ListRestart,
-  PanelLeftClose,
-  PanelLeftOpen,
   PanelRightClose,
   PanelRightOpen,
   Pencil,
   Paperclip,
-  Plus,
   RefreshCcw,
   Send,
-  SlidersHorizontal,
   Trash2,
   X
 } from "lucide-react";
@@ -42,6 +34,8 @@ import { AssetPickerModal } from "../components/AssetPickerModal";
 import { RichText } from "../components/RichText";
 import { formatTime } from "../lib/format";
 import { Avatar, EmptyState } from "../components/Shell";
+import { conversationRoute, readRememberedConversationId, rememberConversationId } from "../lib/runtime";
+import { RuntimeIframe } from "../components/RuntimeIframe";
 
 type ChatPageProps = {
   assets: Asset[];
@@ -55,8 +49,36 @@ type ChatPageProps = {
   onConversationUpdate: (conversation: Conversation) => void;
 };
 
-type CreateMode = "character" | "world";
 type AssetTarget = "message" | "avatar" | "background" | "user-avatar";
+type InspectorView = "context" | "memory" | "appearance" | "model" | "prompt";
+
+type ParsedRenderBlock = {
+  text: string;
+  renderHtml: string | null;
+};
+
+const renderBlockPattern = /```lumentale-render\s*([\s\S]*?)```/i;
+
+const parseRenderBlock = (content: string): ParsedRenderBlock => {
+  const match = content.match(renderBlockPattern);
+  if (!match) {
+    return { text: content, renderHtml: null };
+  }
+
+  const rawPayload = String(match[1] ?? "").trim();
+  let renderHtml: string | null = null;
+  try {
+    const parsed = JSON.parse(rawPayload);
+    renderHtml = typeof parsed?.html === "string" ? parsed.html : null;
+  } catch {
+    renderHtml = null;
+  }
+
+  return {
+    text: content.replace(renderBlockPattern, "").trim(),
+    renderHtml
+  };
+};
 
 export function ChatPage({
   assets,
@@ -72,8 +94,7 @@ export function ChatPage({
   const { conversationId } = useParams();
   const navigate = useNavigate();
   const assetUploadRef = useRef<HTMLInputElement>(null);
-  const conversationImportRef = useRef<HTMLInputElement>(null);
-  const [activeId, setActiveId] = useState(conversationId ?? conversations[0]?.id ?? "");
+  const [activeId, setActiveId] = useState(conversationId ?? "");
   const [draft, setDraft] = useState("");
   const [sending, setSending] = useState(false);
   const [chatNotice, setChatNotice] = useAutoDismissMessage();
@@ -82,7 +103,6 @@ export function ChatPage({
   const [promptPreview, setPromptPreview] = useState<PromptPreview | null>(null);
   const [showPrompt, setShowPrompt] = useState(false);
   const [summaryDraft, setSummaryDraft] = useState("");
-  const [showCreateModal, setShowCreateModal] = useState(false);
   const [showAssetPicker, setShowAssetPicker] = useState(false);
   const [assetTarget, setAssetTarget] = useState<AssetTarget>("message");
   const [providerModels, setProviderModels] = useState<ProviderModel[]>([]);
@@ -97,19 +117,12 @@ export function ChatPage({
   const [promptPrefixDraft, setPromptPrefixDraft] = useState("");
   const [promptNotesDraft, setPromptNotesDraft] = useState("");
   const [promptSuffixDraft, setPromptSuffixDraft] = useState("");
-  const [hideConversationPane, setHideConversationPane] = useState(false);
-  const [hideContextPane, setHideContextPane] = useState(false);
-  const [selectionMode, setSelectionMode] = useState(false);
-  const [createMode, setCreateMode] = useState<CreateMode>(characters.length > 0 ? "character" : "world");
-  const [newCharacterId, setNewCharacterId] = useState(characters[0]?.id ?? "");
-  const [newWorldPackId, setNewWorldPackId] = useState(worldPacks[0]?.id ?? "");
-  const [newPresetId, setNewPresetId] = useState(presets.find((item) => item.active)?.id ?? presets[0]?.id ?? "");
-  const [selectedConversationIds, setSelectedConversationIds] = useState<string[]>([]);
+  const [hideContextPane, setHideContextPane] = useState(true);
+  const [inspectorView, setInspectorView] = useState<InspectorView>("context");
   const [memoryDrafts, setMemoryDrafts] = useState<Record<string, string>>({});
 
   const activeConversation =
-    conversations.find((conversation) => conversation.id === (conversationId ?? activeId)) ??
-    conversations[0];
+    conversations.find((conversation) => conversation.id === (conversationId ?? activeId));
   const character = characters.find((item) => item.id === activeConversation?.characterId);
   const activeWorldPack = worldPacks.find((pack) => pack.id === activeConversation?.worldPackId);
   const linkedWorldbookIds = new Set(activeWorldPack?.worldbookIds ?? []);
@@ -128,6 +141,7 @@ export function ChatPage({
   const activeProvider = providers.find((provider) => provider.id === effectiveProviderId) ?? providers[0];
   const currentLabel = character?.name ?? activeWorldPack?.name ?? "未命名聊天";
   const currentSubtitle = character?.subtitle ?? activeWorldPack?.subtitle ?? "";
+  const runtime = activeWorldPack?.runtime ?? character?.runtime;
   const activeSummary = activeConversation?.summary;
   const activeMemoryItems = activeConversation?.memoryItems ?? [];
   const activeContextSettings = activeConversation?.contextSettings ?? {
@@ -146,19 +160,30 @@ export function ChatPage({
       setActiveId(conversationId);
       return;
     }
-    if (!conversations.some((conversation) => conversation.id === activeId)) {
-      setActiveId(conversations[0]?.id ?? "");
+    const rememberedId = readRememberedConversationId();
+    const fallbackConversation = conversations
+      .slice()
+      .sort((a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime())[0];
+    const rememberedConversation =
+      conversations.find((conversation) => conversation.id === rememberedId) ??
+      fallbackConversation;
+
+    if (rememberedConversation) {
+      setActiveId(rememberedConversation.id);
+      navigate(conversationRoute(rememberedConversation, characters, worldPacks), { replace: true });
+      return;
     }
-  }, [conversationId, conversations, activeId]);
+
+    if (activeId && !conversations.some((conversation) => conversation.id === activeId)) {
+      setActiveId("");
+    }
+  }, [conversationId, conversations, activeId, navigate, characters, worldPacks]);
 
   useEffect(() => {
-    if (!showCreateModal) {
-      setCreateMode(characters.length > 0 ? "character" : "world");
-      setNewCharacterId(characters[0]?.id ?? "");
-      setNewWorldPackId(worldPacks[0]?.id ?? "");
-      setNewPresetId(presets.find((item) => item.active)?.id ?? presets[0]?.id ?? "");
+    if (activeConversation?.id) {
+      rememberConversationId(activeConversation.id);
     }
-  }, [showCreateModal, characters, worldPacks, presets]);
+  }, [activeConversation?.id]);
 
   useEffect(() => {
     setProviderModels([]);
@@ -204,12 +229,6 @@ export function ChatPage({
       Object.fromEntries((activeMemoryItems ?? []).map((item) => [item.id, item.content]))
     );
   }, [activeConversation?.id, activeMemoryItems]);
-
-  const recentConversations = useMemo(
-    () =>
-      conversations.slice().sort((a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime()),
-    [conversations]
-  );
 
   const messageAssets = assets.filter((asset) => asset.kind === "chat-image" || asset.kind === "background");
   const avatarAssets = assets.filter((asset) => asset.kind === "character-avatar" || asset.kind === "background");
@@ -329,33 +348,6 @@ export function ChatPage({
     }
   };
 
-  const createConversation = async () => {
-    const preset = presets.find((item) => item.id === newPresetId) ?? presets.find((item) => item.active) ?? presets[0];
-    const selectedCharacterId = createMode === "character" ? newCharacterId : "";
-    const selectedWorldPackId = createMode === "world" ? newWorldPackId : "";
-
-    if (!selectedCharacterId && !selectedWorldPackId) return;
-
-    const conversation = await api.createConversation({
-      characterId: selectedCharacterId,
-      worldPackId: selectedWorldPackId,
-      preset
-    });
-    setShowCreateModal(false);
-    setActiveId(conversation.id);
-    navigate(`/chat/${conversation.id}`);
-    await onRefresh();
-  };
-
-  const openConversation = (conversation: Conversation) => {
-    if (selectionMode) {
-      toggleConversationSelection(conversation.id);
-      return;
-    }
-    setActiveId(conversation.id);
-    navigate(`/chat/${conversation.id}`);
-  };
-
   const startEdit = (message: Message) => {
     setEditingMessageId(message.id);
     setEditingContent(message.content);
@@ -403,22 +395,6 @@ export function ChatPage({
     if (!activeConversation) return;
     const baseName = (activeConversation.title || currentLabel || "conversation").trim() || "conversation";
     await api.exportConversation(activeConversation.id, `${baseName}.conversation.json`);
-  };
-
-  const importConversation = async (event: ChangeEvent<HTMLInputElement>) => {
-    const file = event.target.files?.[0];
-    if (!file) return;
-    try {
-      const conversation = await api.importConversation(file);
-      await onRefresh();
-      setActiveId(conversation.id);
-      navigate(`/chat/${conversation.id}`);
-      setChatNotice(`已导入聊天「${conversation.title}」`);
-    } catch (error) {
-      setChatNotice(error instanceof Error ? error.message : "导入聊天失败");
-    } finally {
-      event.target.value = "";
-    }
   };
 
   const updateConversationConfig = async (payload: Partial<Conversation>) => {
@@ -587,35 +563,6 @@ export function ChatPage({
     event.target.value = "";
   };
 
-  const toggleConversationSelection = (conversationIdToToggle: string) => {
-    setSelectedConversationIds((current) =>
-      current.includes(conversationIdToToggle)
-        ? current.filter((item) => item !== conversationIdToToggle)
-        : [...current, conversationIdToToggle]
-    );
-  };
-
-  const removeSelectedConversations = async () => {
-    if (selectedConversationIds.length === 0) return;
-    const confirmed = window.confirm(`删除已选中的 ${selectedConversationIds.length} 个聊天？`);
-    if (!confirmed) return;
-
-    const removedActive = activeConversation ? selectedConversationIds.includes(activeConversation.id) : false;
-    const remaining = recentConversations.filter((item) => !selectedConversationIds.includes(item.id));
-
-    for (const conversationItemId of selectedConversationIds) {
-      await api.deleteConversation(conversationItemId);
-    }
-
-    setSelectionMode(false);
-    setSelectedConversationIds([]);
-    await onRefresh();
-
-    if (removedActive) {
-      navigate(remaining[0] ? `/chat/${remaining[0].id}` : "/chat");
-    }
-  };
-
   const renderConversationVisual = () => {
     if (activeConversation?.customAvatarUrl) {
       return <Avatar name={currentLabel} color={character?.avatarColor ?? "#7f95a1"} imageUrl={activeConversation.customAvatarUrl} />;
@@ -638,81 +585,34 @@ export function ChatPage({
   );
 
   const hasActiveConversation = Boolean(activeConversation);
+  const conversationStats = [
+    { label: "消息", value: activeConversation?.messages.length ?? 0 },
+    { label: "记忆", value: activeMemoryItems.length },
+    { label: "设定", value: linkedWorldbooks.length }
+  ];
 
   return (
-    <div className={`chat-layout${hideConversationPane ? " chat-hide-conversations" : ""}${hideContextPane ? " chat-hide-context" : ""}`}>
-      <aside className="conversation-pane">
-        <div className="pane-toolbar">
-          {selectionMode ? (
-            <>
-              <button className="danger-button" onClick={removeSelectedConversations} disabled={selectedConversationIds.length === 0}>
-                <Trash2 size={16} /> 删除选中
-              </button>
-              <button className="ghost-button" onClick={() => { setSelectionMode(false); setSelectedConversationIds([]); }}>
-                取消
-              </button>
-            </>
-          ) : (
-            <>
-              <input
-                ref={conversationImportRef}
-                className="hidden-input"
-                type="file"
-                accept=".json,application/json"
-                onChange={importConversation}
-              />
-              <button className="ghost-button" onClick={() => conversationImportRef.current?.click()}>
-                <Import size={16} /> 导入聊天
-              </button>
-              <button className="primary-button" onClick={() => setShowCreateModal(true)}>
-                <Plus size={16} /> 新建聊天
-              </button>
-              <button className="icon-button" title="选择聊天" onClick={() => setSelectionMode(true)}>
-                <SlidersHorizontal size={16} />
-              </button>
-            </>
-          )}
-        </div>
-
-        <div className="conversation-list">
-          {recentConversations.map((conversation) => (
-            <button
-              className={`conversation-item ${conversation.id === activeConversation?.id ? "active" : ""} ${selectedConversationIds.includes(conversation.id) ? "item-selected" : ""}`}
-              key={conversation.id}
-              onClick={() => openConversation(conversation)}
-            >
-              {selectionMode && (
-                <span className={`selection-indicator ${selectedConversationIds.includes(conversation.id) ? "active" : ""}`}>
-                  {selectedConversationIds.includes(conversation.id) && <Check size={14} />}
-                </span>
-              )}
-              <span>{conversation.title}</span>
-              <small>{formatTime(conversation.updatedAt)}</small>
-            </button>
-          ))}
-        </div>
-      </aside>
-
-      <section
-        className={`chat-main ${activeConversation?.backgroundUrl ? "chat-main-with-bg" : ""}`}
-        style={activeConversation?.backgroundUrl ? { backgroundImage: `linear-gradient(rgb(247 251 252 / 0.9), rgb(247 251 252 / 0.9)), url(${activeConversation.backgroundUrl})` } : undefined}
-      >
+    <div className={`chat-layout chat-single-column${hideContextPane ? " chat-hide-context" : ""}`}>
+      <section className="chat-main">
         {hasActiveConversation ? (
           <>
             <div className="chat-header">
-              {renderConversationVisual()}
-              <div>
-                <h2>{currentLabel}</h2>
-                <p>{currentSubtitle || "聊天记录"}</p>
+              <div className="chat-header-main">
+                {renderConversationVisual()}
+                <div className="chat-title-block">
+                  <h2>{currentLabel}</h2>
+                  <p>{currentSubtitle || "聊天记录"}</p>
+                </div>
+              </div>
+              <div className="chat-header-stats">
+                {conversationStats.map((item) => (
+                  <div key={item.label} className="chat-header-stat">
+                    <span>{item.label}</span>
+                    <strong>{item.value}</strong>
+                  </div>
+                ))}
               </div>
               <div className="chat-header-actions">
-                <button
-                  className="icon-button"
-                  onClick={() => setHideConversationPane((current) => !current)}
-                  title={hideConversationPane ? "显示聊天列表" : "隐藏聊天列表"}
-                >
-                  {hideConversationPane ? <PanelLeftOpen size={16} /> : <PanelLeftClose size={16} />}
-                </button>
                 <button
                   className="icon-button"
                   onClick={() => setHideContextPane((current) => !current)}
@@ -754,18 +654,31 @@ export function ChatPage({
                       ) : (
                         (() => {
                           const parsed = parseMessageContent(message.content);
+                          const renderBlock = message.role === "assistant" ? parseRenderBlock(parsed.text || message.content) : null;
+                          const messageText = renderBlock ? renderBlock.text : parsed.text;
                           return (
                             <div className="message-content-stack">
                               {parsed.imageUrl && <img className="message-image" src={parsed.imageUrl} alt={parsed.imageName} />}
-                              {parsed.text && (
+                              {messageText && (
                                 message.role === "assistant"
-                                  ? <RichText content={parsed.text} className="message-rich-text" />
-                                  : <p>{parsed.text}</p>
+                                  ? <RichText content={messageText} className="message-rich-text" />
+                                  : <p>{messageText}</p>
                               )}
-                              {!parsed.imageUrl && !parsed.text && (
+                              {!parsed.imageUrl && !messageText && (
                                 message.role === "assistant"
                                   ? <RichText content={message.content} className="message-rich-text" />
                                   : <p>{message.content}</p>
+                              )}
+                              {message.role === "assistant" && renderBlock?.renderHtml && (
+                                <div className="message-render-surface">
+                                  <RuntimeIframe
+                                    className="message-render-frame"
+                                    src={runtime?.runtimeChatRender?.shellEntryHtml}
+                                    protocol="render-block-v1"
+                                    payload={{ html: renderBlock.renderHtml }}
+                                    title="消息渲染"
+                                  />
+                                </div>
                               )}
                             </div>
                           );
@@ -832,601 +745,520 @@ export function ChatPage({
             {chatNotice && <div className="chat-inline-notice">{chatNotice}</div>}
           </>
         ) : (
-          <EmptyState title="还没有聊天记录。可以从角色卡、世界，或者这里的新建聊天开始。" />
+          <EmptyState title="从角色卡或世界包里选择一个本地存档进入聊天。" />
         )}
       </section>
 
       <aside className="context-pane">
-        {character && (
-          <section>
-            <h3>角色</h3>
-            <div className="profile-mini">
-              <Avatar name={character.name} color={character.avatarColor} imageUrl={character.avatarUrl} />
-              <div>
-                <strong>{character.name}</strong>
-                <span>{character.description}</span>
-              </div>
+        <div className="context-pane-shell">
+          <div className="pane-heading context-pane-heading">
+            <div>
+              <h2>检查栏</h2>
+              <p>上下文与会话设置</p>
             </div>
-          </section>
-        )}
-
-        {activeWorldPack && (
-          <section>
-            <h3>世界</h3>
-            <div className="mini-row">
-              <span>{activeWorldPack.name}</span>
-              <small>{activeWorldPack.worldbookIds.length} 组设定</small>
-            </div>
-          </section>
-        )}
-
-        <section>
-          <h3>设定</h3>
-          {linkedWorldbooks.map((book) => (
-            <div className="mini-row" key={book.id}>
-              <span>{book.name}</span>
-              <small>{book.entries.length} 条目</small>
-            </div>
-          ))}
-          {linkedWorldbooks.length === 0 && <div className="empty-inline">暂无设定</div>}
-        </section>
-
-        <section>
-          <h3>上下文</h3>
-          <div className="mini-row">
-            <span>摘要压缩</span>
-            <small>{activeContextSettings.enableSummary ? "已启用" : "已关闭"}</small>
+            <button
+              className="icon-button pane-collapse-button"
+              onClick={() => setHideContextPane((current) => !current)}
+              title={hideContextPane ? "显示设置栏" : "隐藏设置栏"}
+            >
+              {hideContextPane ? <PanelRightOpen size={16} /> : <PanelRightClose size={16} />}
+            </button>
           </div>
-          <label className="toggle-row">
-            <span>启用摘要压缩</span>
-            <input
-              type="checkbox"
-              checked={activeContextSettings.enableSummary}
-              onChange={(event) => void updateContextSettings({ enableSummary: event.target.checked })}
-              disabled={!activeConversation}
-            />
-          </label>
-          <label className="toggle-row">
-            <span>启用长期记忆</span>
-            <input
-              type="checkbox"
-              checked={activeContextSettings.enableMemory}
-              onChange={(event) => void updateContextSettings({ enableMemory: event.target.checked })}
-              disabled={!activeConversation}
-            />
-          </label>
-          <label className="range-line">
-            最大记忆条数
-            <input
-              type="number"
-              min="1"
-              max="12"
-              value={activeContextSettings.maxMemoryItems}
-              onChange={(event) => void updateContextSettings({ maxMemoryItems: Number(event.target.value) || 6 })}
-              disabled={!activeConversation}
-            />
-          </label>
-          <div className="entry-stack compact">
-            <article>
-              <strong>当前摘要</strong>
-              <textarea
-                value={summaryDraft}
-                onChange={(event) => setSummaryDraft(event.target.value)}
-                placeholder="后台会自动维护摘要，你也可以手动调整。"
-                disabled={!activeConversation}
-              />
-              <div className="button-row">
-                <button className="ghost-button" type="button" onClick={() => setSummaryDraft(activeSummary?.long ?? "")} disabled={!activeConversation}>
-                  重置
-                </button>
-                <button className="primary-button" type="button" onClick={() => void updateConversationSummary()} disabled={!activeConversation}>
-                  保存摘要
-                </button>
-              </div>
-            </article>
-          </div>
-        </section>
 
-        <section>
-          <h3>记忆</h3>
-          {activeMemoryItems.length > 0 ? (
-            <div className="entry-stack compact">
-              {activeMemoryItems.map((memoryItem) => (
-                <article key={memoryItem.id} className="memory-item-card">
-                  <div className="mini-row">
-                    <span>{memoryItem.type}</span>
-                    <small>{memoryItem.scope === "global" ? "全局" : "会话"}</small>
-                  </div>
+          <div className="drawer-tabs" role="tablist" aria-label="聊天检查栏">
+            {[
+              ["context", "上下文"],
+              ["memory", "记忆"],
+              ["appearance", "外观"],
+              ["model", "模型"],
+              ["prompt", "提示词"]
+            ].map(([value, label]) => (
+              <button
+                key={value}
+                type="button"
+                className={inspectorView === value ? "active" : ""}
+                onClick={() => setInspectorView(value as InspectorView)}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+
+          {inspectorView === "context" && (
+            <section>
+              <h3>上下文</h3>
+              <div className="mini-row">
+                <span>摘要压缩</span>
+                <small>{activeContextSettings.enableSummary ? "已启用" : "已关闭"}</small>
+              </div>
+              <label className="toggle-row">
+                <span>启用摘要压缩</span>
+                <input
+                  type="checkbox"
+                  checked={activeContextSettings.enableSummary}
+                  onChange={(event) => void updateContextSettings({ enableSummary: event.target.checked })}
+                  disabled={!activeConversation}
+                />
+              </label>
+              <label className="toggle-row">
+                <span>启用长期记忆</span>
+                <input
+                  type="checkbox"
+                  checked={activeContextSettings.enableMemory}
+                  onChange={(event) => void updateContextSettings({ enableMemory: event.target.checked })}
+                  disabled={!activeConversation}
+                />
+              </label>
+              <label className="range-line">
+                最大记忆条数
+                <input
+                  type="number"
+                  min="1"
+                  max="12"
+                  value={activeContextSettings.maxMemoryItems}
+                  onChange={(event) => void updateContextSettings({ maxMemoryItems: Number(event.target.value) || 6 })}
+                  disabled={!activeConversation}
+                />
+              </label>
+              <div className="entry-stack compact">
+                <article>
+                  <strong>当前摘要</strong>
                   <textarea
-                    value={memoryDrafts[memoryItem.id] ?? memoryItem.content}
-                    onChange={(event) => setMemoryDrafts((current) => ({ ...current, [memoryItem.id]: event.target.value }))}
+                    value={summaryDraft}
+                    onChange={(event) => setSummaryDraft(event.target.value)}
+                    placeholder="后台会自动维护摘要，你也可以手动调整。"
                     disabled={!activeConversation}
                   />
                   <div className="button-row">
-                    <button className="ghost-button" type="button" onClick={() => void saveMemoryItem(memoryItem)} disabled={!activeConversation}>
-                      保存
+                    <button className="ghost-button" type="button" onClick={() => setSummaryDraft(activeSummary?.long ?? "")} disabled={!activeConversation}>
+                      重置
                     </button>
-                    <button className="ghost-button" type="button" onClick={() => void toggleMemoryItem(memoryItem, { pinned: !memoryItem.pinned })} disabled={!activeConversation}>
-                      {memoryItem.pinned ? "取消置顶" : "置顶"}
-                    </button>
-                    <button className="ghost-button" type="button" onClick={() => void toggleMemoryItem(memoryItem, { disabled: !memoryItem.disabled })} disabled={!activeConversation}>
-                      {memoryItem.disabled ? "启用" : "禁用"}
-                    </button>
-                    <button className="danger-button" type="button" onClick={() => void deleteMemoryItem(memoryItem)} disabled={!activeConversation}>
-                      删除
+                    <button className="primary-button" type="button" onClick={() => void updateConversationSummary()} disabled={!activeConversation}>
+                      保存摘要
                     </button>
                   </div>
                 </article>
-              ))}
-            </div>
-          ) : (
-            <div className="empty-inline">当前还没有长期记忆。</div>
-          )}
-        </section>
-
-        <section>
-          <h3>外观</h3>
-          <div className="chat-appearance-preview">
-            <div className="chat-appearance-avatar">
-              {renderConversationVisual()}
-              <span>角色头像</span>
-            </div>
-            <div className="chat-appearance-avatar">
-              {renderUserAvatar()}
-              <span>{activeConversation?.showUserAvatar ? "用户头像已显示" : "用户头像已隐藏"}</span>
-            </div>
-            <div className="chat-appearance-bg">
-              {activeConversation?.backgroundUrl ? <img src={activeConversation.backgroundUrl} alt="聊天背景" /> : <div className="chat-appearance-bg-empty">未设定背景</div>}
-            </div>
-          </div>
-          <div className="entry-stack compact">
-            <label className="toggle-row">
-              <span>显示用户头像</span>
-              <input
-                type="checkbox"
-                checked={Boolean(activeConversation?.showUserAvatar)}
-                onChange={(event) => activeConversation && updateConversationConfig({ showUserAvatar: event.target.checked })}
-                disabled={!activeConversation}
-              />
-            </label>
-            <button className="ghost-button" type="button" onClick={() => openAssetPicker("avatar")}>
-              更换头像
-            </button>
-            <button className="ghost-button" type="button" onClick={() => { setAssetTarget("avatar"); assetUploadRef.current?.click(); }}>
-              上传头像
-            </button>
-            <button
-              className="ghost-button"
-              type="button"
-              onClick={() => activeConversation && updateConversationConfig({ customAvatarUrl: "" })}
-              disabled={!activeConversation?.customAvatarUrl}
-            >
-              清除头像
-            </button>
-            <button className="ghost-button" type="button" onClick={() => openAssetPicker("user-avatar")}>
-              选择用户头像
-            </button>
-            <button className="ghost-button" type="button" onClick={() => { setAssetTarget("user-avatar"); assetUploadRef.current?.click(); }}>
-              上传用户头像
-            </button>
-            <button
-              className="ghost-button"
-              type="button"
-              onClick={() => activeConversation && updateConversationConfig({ userAvatarUrl: "" })}
-              disabled={!activeConversation?.userAvatarUrl}
-            >
-              清除用户头像
-            </button>
-            <button className="ghost-button" type="button" onClick={() => openAssetPicker("background")}>
-              设定背景
-            </button>
-            <button className="ghost-button" type="button" onClick={() => { setAssetTarget("background"); assetUploadRef.current?.click(); }}>
-              上传背景
-            </button>
-            <button
-              className="ghost-button"
-              type="button"
-              onClick={() => activeConversation && updateConversationConfig({ backgroundUrl: "" })}
-              disabled={!activeConversation?.backgroundUrl}
-            >
-              清除背景
-            </button>
-          </div>
-        </section>
-
-        <section>
-          <h3>聊天提示词</h3>
-          <div className="entry-stack compact">
-            <label>
-              前置词
-              <textarea
-                className="prompt-textarea"
-                value={promptPrefixDraft}
-                onChange={(event) => setPromptPrefixDraft(event.target.value)}
-                onBlur={() => void updateConversationConfig({ promptPrefix: promptPrefixDraft })}
-                disabled={!activeConversation}
-              />
-            </label>
-            <label>
-              提示词
-              <textarea
-                className="prompt-textarea prompt-textarea-main"
-                value={promptNotesDraft}
-                onChange={(event) => setPromptNotesDraft(event.target.value)}
-                onBlur={() => void updateConversationConfig({ promptNotes: promptNotesDraft })}
-                disabled={!activeConversation}
-              />
-            </label>
-            <label>
-              后置词
-              <textarea
-                className="prompt-textarea"
-                value={promptSuffixDraft}
-                onChange={(event) => setPromptSuffixDraft(event.target.value)}
-                onBlur={() => void updateConversationConfig({ promptSuffix: promptSuffixDraft })}
-                disabled={!activeConversation}
-              />
-            </label>
-          </div>
-        </section>
-
-        <section>
-          <h3>模型</h3>
-          <div className="mini-row">
-            <span>{activePreset?.name ?? "未配置"}</span>
-            <small>{`${activeProvider?.name ?? "未选渠道"} · ${effectiveModel || "未填模型"}`}</small>
-          </div>
-          <label className="range-line">
-            预设
-            <select
-              value={activeConversation?.presetId ?? activePreset?.id ?? ""}
-              onChange={(event) => void applyPresetToConversation(event.target.value)}
-              disabled={!activeConversation}
-            >
-              {presets.map((item) => (
-                <option key={item.id} value={item.id}>{item.name}</option>
-              ))}
-            </select>
-          </label>
-          <label className="range-line">
-            渠道
-            <select
-              value={effectiveProviderId}
-              onChange={(event) => updateConversationConfig({ providerId: event.target.value })}
-              disabled={!activeConversation}
-            >
-              {providers.map((item) => (
-                <option key={item.id} value={item.id}>{item.name}</option>
-              ))}
-            </select>
-          </label>
-          <label className="range-line">
-            模型标识
-            <input
-              type="text"
-              value={modelDraft}
-              onChange={(event) => setModelDraft(event.target.value)}
-              onBlur={() => void persistModelDraft()}
-              onKeyDown={(event) => {
-                if (event.key === "Enter") {
-                  event.preventDefault();
-                  void persistModelDraft();
-                }
-              }}
-              placeholder="例如 gpt-5.4-mini"
-              disabled={!activeConversation}
-              list="conversation-model-options"
-            />
-          </label>
-          {providerModels.length > 0 && (
-            <label className="range-line">
-              渠道模型
-              <select
-                value={providerModels.some((item) => item.id === effectiveModel) ? effectiveModel : ""}
-                onChange={(event) => {
-                  setModelDraft(event.target.value);
-                  void updateConversationConfig({ model: event.target.value });
-                }}
-                disabled={!activeConversation}
-              >
-                <option value="">从已读取模型中选择</option>
-                {providerModels.map((item) => (
-                  <option key={item.id} value={item.id}>{item.label || item.id}</option>
-                ))}
-              </select>
-            </label>
-          )}
-          <datalist id="conversation-model-options">
-            {providerModels.map((item) => (
-              <option key={item.id} value={item.id} />
-            ))}
-          </datalist>
-          <div className="button-row">
-            <button className="ghost-button" type="button" onClick={fetchConversationModels} disabled={!activeConversation || !activeProvider || loadingModels}>
-              {loadingModels ? "读取中..." : "读取模型"}
-            </button>
-            <button className="ghost-button" type="button" onClick={resetConversationModelConfig} disabled={!activeConversation || !activePreset}>
-              <ListRestart size={15} /> 重置为预设
-            </button>
-          </div>
-          {modelsNotice && <div className="empty-inline">{modelsNotice}</div>}
-          <label className="range-line">
-            <div className="range-head">
-              <span>温度</span>
-              <strong>{effectiveTemperature.toFixed(2)}</strong>
-            </div>
-            <div className="range-control">
-              <input
-                type="range"
-                min="0"
-                max="1"
-                step="0.01"
-                value={effectiveTemperature}
-                onChange={(event) => {
-                  const value = Number(event.target.value);
-                  setTemperatureDraft(String(value));
-                  void updateConversationConfig({ temperature: value });
-                }}
-                disabled={!activeConversation}
-              />
-              <input
-                type="number"
-                min="0"
-                max="1"
-                step="0.01"
-                value={temperatureDraft}
-                onChange={(event) => setTemperatureDraft(event.target.value)}
-                onBlur={() => void persistNumericConfig("temperature", temperatureDraft, 0, 1, effectiveTemperature)}
-                onKeyDown={(event) => {
-                  if (event.key === "Enter") {
-                    event.preventDefault();
-                    void persistNumericConfig("temperature", temperatureDraft, 0, 1, effectiveTemperature);
-                  }
-                }}
-                disabled={!activeConversation}
-              />
-            </div>
-          </label>
-          <label className="range-line">
-            <div className="range-head">
-              <span>Top P</span>
-              <strong>{effectiveTopP.toFixed(2)}</strong>
-            </div>
-            <div className="range-control">
-              <input
-                type="range"
-                min="0"
-                max="1"
-                step="0.01"
-                value={effectiveTopP}
-                onChange={(event) => {
-                  const value = Number(event.target.value);
-                  setTopPDraft(String(value));
-                  void updateConversationConfig({ topP: value });
-                }}
-                disabled={!activeConversation}
-              />
-              <input
-                type="number"
-                min="0"
-                max="1"
-                step="0.01"
-                value={topPDraft}
-                onChange={(event) => setTopPDraft(event.target.value)}
-                onBlur={() => void persistNumericConfig("topP", topPDraft, 0, 1, effectiveTopP)}
-                onKeyDown={(event) => {
-                  if (event.key === "Enter") {
-                    event.preventDefault();
-                    void persistNumericConfig("topP", topPDraft, 0, 1, effectiveTopP);
-                  }
-                }}
-                disabled={!activeConversation}
-              />
-            </div>
-          </label>
-          <label className="range-line">
-            <div className="range-head">
-              <span>最大回复长度</span>
-              <strong>{effectiveMaxTokens}</strong>
-            </div>
-            <div className="range-control">
-              <input
-                type="range"
-                min="128"
-                max="8192"
-                step="64"
-                value={effectiveMaxTokens}
-                onChange={(event) => {
-                  const value = Number(event.target.value);
-                  setMaxTokensDraft(String(value));
-                  void updateConversationConfig({ maxTokens: value });
-                }}
-                disabled={!activeConversation}
-              />
-              <input
-                type="number"
-                min="128"
-                max="8192"
-                step="64"
-                value={maxTokensDraft}
-                onChange={(event) => setMaxTokensDraft(event.target.value)}
-                onBlur={() => void persistNumericConfig("maxTokens", maxTokensDraft, 128, 8192, effectiveMaxTokens)}
-                onKeyDown={(event) => {
-                  if (event.key === "Enter") {
-                    event.preventDefault();
-                    void persistNumericConfig("maxTokens", maxTokensDraft, 128, 8192, effectiveMaxTokens);
-                  }
-                }}
-                disabled={!activeConversation}
-              />
-            </div>
-          </label>
-          <label className="range-line">
-            <div className="range-head">
-              <span>Frequency Penalty</span>
-              <strong>{effectiveFrequencyPenalty.toFixed(2)}</strong>
-            </div>
-            <div className="range-control">
-              <input
-                type="range"
-                min="-2"
-                max="2"
-                step="0.01"
-                value={effectiveFrequencyPenalty}
-                onChange={(event) => {
-                  const value = Number(event.target.value);
-                  setFrequencyPenaltyDraft(String(value));
-                  void updateConversationConfig({ frequencyPenalty: value });
-                }}
-                disabled={!activeConversation}
-              />
-              <input
-                type="number"
-                min="-2"
-                max="2"
-                step="0.01"
-                value={frequencyPenaltyDraft}
-                onChange={(event) => setFrequencyPenaltyDraft(event.target.value)}
-                onBlur={() => void persistNumericConfig("frequencyPenalty", frequencyPenaltyDraft, -2, 2, effectiveFrequencyPenalty)}
-                onKeyDown={(event) => {
-                  if (event.key === "Enter") {
-                    event.preventDefault();
-                    void persistNumericConfig("frequencyPenalty", frequencyPenaltyDraft, -2, 2, effectiveFrequencyPenalty);
-                  }
-                }}
-                disabled={!activeConversation}
-              />
-            </div>
-          </label>
-          <label className="range-line">
-            <div className="range-head">
-              <span>Presence Penalty</span>
-              <strong>{effectivePresencePenalty.toFixed(2)}</strong>
-            </div>
-            <div className="range-control">
-              <input
-                type="range"
-                min="-2"
-                max="2"
-                step="0.01"
-                value={effectivePresencePenalty}
-                onChange={(event) => {
-                  const value = Number(event.target.value);
-                  setPresencePenaltyDraft(String(value));
-                  void updateConversationConfig({ presencePenalty: value });
-                }}
-                disabled={!activeConversation}
-              />
-              <input
-                type="number"
-                min="-2"
-                max="2"
-                step="0.01"
-                value={presencePenaltyDraft}
-                onChange={(event) => setPresencePenaltyDraft(event.target.value)}
-                onBlur={() => void persistNumericConfig("presencePenalty", presencePenaltyDraft, -2, 2, effectivePresencePenalty)}
-                onKeyDown={(event) => {
-                  if (event.key === "Enter") {
-                    event.preventDefault();
-                    void persistNumericConfig("presencePenalty", presencePenaltyDraft, -2, 2, effectivePresencePenalty);
-                  }
-                }}
-                disabled={!activeConversation}
-              />
-            </div>
-          </label>
-        </section>
-      </aside>
-
-      {showCreateModal && (
-        <div className="modal-backdrop" role="dialog" aria-modal="true">
-          <section className="floating-detail create-chat-modal">
-            <div className="detail-title">
-              <div>
-                <h2>新建聊天</h2>
               </div>
-              <button className="icon-button" onClick={() => setShowCreateModal(false)} title="关闭">
-                <X size={17} />
-              </button>
-            </div>
-
-            <div className="choice-mode-tabs">
-              <button
-                className={createMode === "character" ? "active" : ""}
-                onClick={() => setCreateMode("character")}
-                disabled={characters.length === 0}
-              >
-                <Bot size={16} /> 角色卡
-              </button>
-              <button
-                className={createMode === "world" ? "active" : ""}
-                onClick={() => setCreateMode("world")}
-                disabled={worldPacks.length === 0}
-              >
-                <Boxes size={16} /> 世界
-              </button>
-            </div>
-
-            <div className="choice-grid">
-              {createMode === "character" ? (
-                characters.map((item) => (
-                  <button
-                    key={item.id}
-                    className={`choice-card ${newCharacterId === item.id ? "active" : ""}`}
-                    onClick={() => setNewCharacterId(item.id)}
-                  >
-                    <div className="collection-cover">
-                      {item.avatarUrl ? (
-                        <img src={item.avatarUrl} alt="" />
-                      ) : (
-                        <Avatar name={item.name} color={item.avatarColor} />
-                      )}
-                    </div>
-                    <strong>{item.name}</strong>
-                    <small>{item.subtitle || "角色卡"}</small>
-                  </button>
-                ))
+            </section>
+          )}
+          {inspectorView === "memory" && (
+            <section>
+              <h3>记忆</h3>
+              {activeMemoryItems.length > 0 ? (
+                <div className="entry-stack compact">
+                  {activeMemoryItems.map((memoryItem) => (
+                    <article key={memoryItem.id} className="memory-item-card">
+                      <div className="mini-row">
+                        <span>{memoryItem.type}</span>
+                        <small>{memoryItem.scope === "global" ? "全局" : "会话"}</small>
+                      </div>
+                      <textarea
+                        value={memoryDrafts[memoryItem.id] ?? memoryItem.content}
+                        onChange={(event) => setMemoryDrafts((current) => ({ ...current, [memoryItem.id]: event.target.value }))}
+                        disabled={!activeConversation}
+                      />
+                      <div className="button-row">
+                        <button className="ghost-button" type="button" onClick={() => void saveMemoryItem(memoryItem)} disabled={!activeConversation}>
+                          保存
+                        </button>
+                        <button className="ghost-button" type="button" onClick={() => void toggleMemoryItem(memoryItem, { pinned: !memoryItem.pinned })} disabled={!activeConversation}>
+                          {memoryItem.pinned ? "取消置顶" : "置顶"}
+                        </button>
+                        <button className="ghost-button" type="button" onClick={() => void toggleMemoryItem(memoryItem, { disabled: !memoryItem.disabled })} disabled={!activeConversation}>
+                          {memoryItem.disabled ? "启用" : "禁用"}
+                        </button>
+                        <button className="danger-button" type="button" onClick={() => void deleteMemoryItem(memoryItem)} disabled={!activeConversation}>
+                          删除
+                        </button>
+                      </div>
+                    </article>
+                  ))}
+                </div>
               ) : (
-                worldPacks.map((item) => (
-                  <button
-                    key={item.id}
-                    className={`choice-card ${newWorldPackId === item.id ? "active" : ""}`}
-                    onClick={() => setNewWorldPackId(item.id)}
-                  >
-                    <div className="collection-cover cover-art world">
-                      {item.coverUrl ? <img src={item.coverUrl} alt="" /> : <span>{item.name.slice(0, 1)}</span>}
-                    </div>
-                    <strong>{item.name}</strong>
-                    <small>{item.subtitle || "世界"}</small>
-                  </button>
-                ))
+                <div className="empty-inline">当前还没有长期记忆。</div>
               )}
-            </div>
+            </section>
+          )}
 
-            <div className="form-grid one create-chat-options">
-              <label>
-                模型
-                <select value={newPresetId} onChange={(event) => setNewPresetId(event.target.value)}>
+          {inspectorView === "appearance" && (
+            <section>
+              <h3>外观</h3>
+              <div className="entry-stack compact">
+                <div className="mini-row">
+                  <span>角色头像</span>
+                  <small>{activeConversation?.customAvatarUrl ? "已覆盖" : "跟随卡片"}</small>
+                </div>
+                <div className="mini-row">
+                  <span>用户头像</span>
+                  <small>{activeConversation?.userAvatarUrl ? "已设置" : "未设置"}</small>
+                </div>
+                <div className="mini-row">
+                  <span>背景图</span>
+                  <small>{activeConversation?.backgroundUrl ? "已设置" : "未设置"}</small>
+                </div>
+                <label className="toggle-row">
+                  <span>显示用户头像</span>
+                  <input
+                    type="checkbox"
+                    checked={Boolean(activeConversation?.showUserAvatar)}
+                    onChange={(event) => activeConversation && updateConversationConfig({ showUserAvatar: event.target.checked })}
+                    disabled={!activeConversation}
+                  />
+                </label>
+                <button className="ghost-button" type="button" onClick={() => openAssetPicker("avatar")}>
+                  更换头像
+                </button>
+                <button className="ghost-button" type="button" onClick={() => { setAssetTarget("avatar"); assetUploadRef.current?.click(); }}>
+                  上传头像
+                </button>
+                <button
+                  className="ghost-button"
+                  type="button"
+                  onClick={() => activeConversation && updateConversationConfig({ customAvatarUrl: "" })}
+                  disabled={!activeConversation?.customAvatarUrl}
+                >
+                  清除头像
+                </button>
+                <button className="ghost-button" type="button" onClick={() => openAssetPicker("user-avatar")}>
+                  选择用户头像
+                </button>
+                <button className="ghost-button" type="button" onClick={() => { setAssetTarget("user-avatar"); assetUploadRef.current?.click(); }}>
+                  上传用户头像
+                </button>
+                <button
+                  className="ghost-button"
+                  type="button"
+                  onClick={() => activeConversation && updateConversationConfig({ userAvatarUrl: "" })}
+                  disabled={!activeConversation?.userAvatarUrl}
+                >
+                  清除用户头像
+                </button>
+                <button className="ghost-button" type="button" onClick={() => openAssetPicker("background")}>
+                  设定背景
+                </button>
+                <button className="ghost-button" type="button" onClick={() => { setAssetTarget("background"); assetUploadRef.current?.click(); }}>
+                  上传背景
+                </button>
+                <button
+                  className="ghost-button"
+                  type="button"
+                  onClick={() => activeConversation && updateConversationConfig({ backgroundUrl: "" })}
+                  disabled={!activeConversation?.backgroundUrl}
+                >
+                  清除背景
+                </button>
+              </div>
+            </section>
+          )}
+
+          {inspectorView === "prompt" && (
+            <section>
+              <h3>聊天提示词</h3>
+              <div className="entry-stack compact">
+                <label>
+                  前置词
+                  <textarea
+                    className="prompt-textarea"
+                    value={promptPrefixDraft}
+                    onChange={(event) => setPromptPrefixDraft(event.target.value)}
+                    onBlur={() => void updateConversationConfig({ promptPrefix: promptPrefixDraft })}
+                    disabled={!activeConversation}
+                  />
+                </label>
+                <label>
+                  提示词
+                  <textarea
+                    className="prompt-textarea prompt-textarea-main"
+                    value={promptNotesDraft}
+                    onChange={(event) => setPromptNotesDraft(event.target.value)}
+                    onBlur={() => void updateConversationConfig({ promptNotes: promptNotesDraft })}
+                    disabled={!activeConversation}
+                  />
+                </label>
+                <label>
+                  后置词
+                  <textarea
+                    className="prompt-textarea"
+                    value={promptSuffixDraft}
+                    onChange={(event) => setPromptSuffixDraft(event.target.value)}
+                    onBlur={() => void updateConversationConfig({ promptSuffix: promptSuffixDraft })}
+                    disabled={!activeConversation}
+                  />
+                </label>
+              </div>
+            </section>
+          )}
+
+          {inspectorView === "model" && (
+            <section>
+              <h3>模型</h3>
+              <div className="mini-row">
+                <span>{activePreset?.name ?? "未配置"}</span>
+                <small>{`${activeProvider?.name ?? "未选渠道"} · ${effectiveModel || "未填模型"}`}</small>
+              </div>
+              <label className="range-line">
+                预设
+                <select
+                  value={activeConversation?.presetId ?? activePreset?.id ?? ""}
+                  onChange={(event) => void applyPresetToConversation(event.target.value)}
+                  disabled={!activeConversation}
+                >
                   {presets.map((item) => (
                     <option key={item.id} value={item.id}>{item.name}</option>
                   ))}
                 </select>
               </label>
-            </div>
-
-            <div className="detail-footer">
-              <button className="ghost-button" onClick={() => setShowCreateModal(false)}>取消</button>
-              <button
-                className="primary-button"
-                onClick={createConversation}
-                disabled={createMode === "character" ? !newCharacterId : !newWorldPackId}
-              >
-                创建
-              </button>
-            </div>
-          </section>
+              <label className="range-line">
+                渠道
+                <select
+                  value={effectiveProviderId}
+                  onChange={(event) => updateConversationConfig({ providerId: event.target.value })}
+                  disabled={!activeConversation}
+                >
+                  {providers.map((item) => (
+                    <option key={item.id} value={item.id}>{item.name}</option>
+                  ))}
+                </select>
+              </label>
+              <label className="range-line">
+                模型标识
+                <input
+                  type="text"
+                  value={modelDraft}
+                  onChange={(event) => setModelDraft(event.target.value)}
+                  onBlur={() => void persistModelDraft()}
+                  onKeyDown={(event) => {
+                    if (event.key === "Enter") {
+                      event.preventDefault();
+                      void persistModelDraft();
+                    }
+                  }}
+                  placeholder="例如 gpt-5.4-mini"
+                  disabled={!activeConversation}
+                  list="conversation-model-options"
+                />
+              </label>
+              {providerModels.length > 0 && (
+                <label className="range-line">
+                  渠道模型
+                  <select
+                    value={providerModels.some((item) => item.id === effectiveModel) ? effectiveModel : ""}
+                    onChange={(event) => {
+                      setModelDraft(event.target.value);
+                      void updateConversationConfig({ model: event.target.value });
+                    }}
+                    disabled={!activeConversation}
+                  >
+                    <option value="">从已读取模型中选择</option>
+                    {providerModels.map((item) => (
+                      <option key={item.id} value={item.id}>{item.label || item.id}</option>
+                    ))}
+                  </select>
+                </label>
+              )}
+              <datalist id="conversation-model-options">
+                {providerModels.map((item) => (
+                  <option key={item.id} value={item.id} />
+                ))}
+              </datalist>
+              <div className="button-row">
+                <button className="ghost-button" type="button" onClick={fetchConversationModels} disabled={!activeConversation || !activeProvider || loadingModels}>
+                  {loadingModels ? "读取中..." : "读取模型"}
+                </button>
+                <button className="ghost-button" type="button" onClick={resetConversationModelConfig} disabled={!activeConversation || !activePreset}>
+                  <ListRestart size={15} /> 重置为预设
+                </button>
+              </div>
+              {modelsNotice && <div className="empty-inline">{modelsNotice}</div>}
+              <label className="range-line">
+                <div className="range-head">
+                  <span>温度</span>
+                  <strong>{effectiveTemperature.toFixed(2)}</strong>
+                </div>
+                <div className="range-control">
+                  <input
+                    type="range"
+                    min="0"
+                    max="1"
+                    step="0.01"
+                    value={effectiveTemperature}
+                    onChange={(event) => {
+                      const value = Number(event.target.value);
+                      setTemperatureDraft(String(value));
+                      void updateConversationConfig({ temperature: value });
+                    }}
+                    disabled={!activeConversation}
+                  />
+                  <input
+                    type="number"
+                    min="0"
+                    max="1"
+                    step="0.01"
+                    value={temperatureDraft}
+                    onChange={(event) => setTemperatureDraft(event.target.value)}
+                    onBlur={() => void persistNumericConfig("temperature", temperatureDraft, 0, 1, effectiveTemperature)}
+                    onKeyDown={(event) => {
+                      if (event.key === "Enter") {
+                        event.preventDefault();
+                        void persistNumericConfig("temperature", temperatureDraft, 0, 1, effectiveTemperature);
+                      }
+                    }}
+                    disabled={!activeConversation}
+                  />
+                </div>
+              </label>
+              <label className="range-line">
+                <div className="range-head">
+                  <span>Top P</span>
+                  <strong>{effectiveTopP.toFixed(2)}</strong>
+                </div>
+                <div className="range-control">
+                  <input
+                    type="range"
+                    min="0"
+                    max="1"
+                    step="0.01"
+                    value={effectiveTopP}
+                    onChange={(event) => {
+                      const value = Number(event.target.value);
+                      setTopPDraft(String(value));
+                      void updateConversationConfig({ topP: value });
+                    }}
+                    disabled={!activeConversation}
+                  />
+                  <input
+                    type="number"
+                    min="0"
+                    max="1"
+                    step="0.01"
+                    value={topPDraft}
+                    onChange={(event) => setTopPDraft(event.target.value)}
+                    onBlur={() => void persistNumericConfig("topP", topPDraft, 0, 1, effectiveTopP)}
+                    onKeyDown={(event) => {
+                      if (event.key === "Enter") {
+                        event.preventDefault();
+                        void persistNumericConfig("topP", topPDraft, 0, 1, effectiveTopP);
+                      }
+                    }}
+                    disabled={!activeConversation}
+                  />
+                </div>
+              </label>
+              <label className="range-line">
+                <div className="range-head">
+                  <span>最大回复长度</span>
+                  <strong>{effectiveMaxTokens}</strong>
+                </div>
+                <div className="range-control">
+                  <input
+                    type="range"
+                    min="128"
+                    max="8192"
+                    step="64"
+                    value={effectiveMaxTokens}
+                    onChange={(event) => {
+                      const value = Number(event.target.value);
+                      setMaxTokensDraft(String(value));
+                      void updateConversationConfig({ maxTokens: value });
+                    }}
+                    disabled={!activeConversation}
+                  />
+                  <input
+                    type="number"
+                    min="128"
+                    max="8192"
+                    step="64"
+                    value={maxTokensDraft}
+                    onChange={(event) => setMaxTokensDraft(event.target.value)}
+                    onBlur={() => void persistNumericConfig("maxTokens", maxTokensDraft, 128, 8192, effectiveMaxTokens)}
+                    onKeyDown={(event) => {
+                      if (event.key === "Enter") {
+                        event.preventDefault();
+                        void persistNumericConfig("maxTokens", maxTokensDraft, 128, 8192, effectiveMaxTokens);
+                      }
+                    }}
+                    disabled={!activeConversation}
+                  />
+                </div>
+              </label>
+              <label className="range-line">
+                <div className="range-head">
+                  <span>Frequency Penalty</span>
+                  <strong>{effectiveFrequencyPenalty.toFixed(2)}</strong>
+                </div>
+                <div className="range-control">
+                  <input
+                    type="range"
+                    min="-2"
+                    max="2"
+                    step="0.01"
+                    value={effectiveFrequencyPenalty}
+                    onChange={(event) => {
+                      const value = Number(event.target.value);
+                      setFrequencyPenaltyDraft(String(value));
+                      void updateConversationConfig({ frequencyPenalty: value });
+                    }}
+                    disabled={!activeConversation}
+                  />
+                  <input
+                    type="number"
+                    min="-2"
+                    max="2"
+                    step="0.01"
+                    value={frequencyPenaltyDraft}
+                    onChange={(event) => setFrequencyPenaltyDraft(event.target.value)}
+                    onBlur={() => void persistNumericConfig("frequencyPenalty", frequencyPenaltyDraft, -2, 2, effectiveFrequencyPenalty)}
+                    onKeyDown={(event) => {
+                      if (event.key === "Enter") {
+                        event.preventDefault();
+                        void persistNumericConfig("frequencyPenalty", frequencyPenaltyDraft, -2, 2, effectiveFrequencyPenalty);
+                      }
+                    }}
+                    disabled={!activeConversation}
+                  />
+                </div>
+              </label>
+              <label className="range-line">
+                <div className="range-head">
+                  <span>Presence Penalty</span>
+                  <strong>{effectivePresencePenalty.toFixed(2)}</strong>
+                </div>
+                <div className="range-control">
+                  <input
+                    type="range"
+                    min="-2"
+                    max="2"
+                    step="0.01"
+                    value={effectivePresencePenalty}
+                    onChange={(event) => {
+                      const value = Number(event.target.value);
+                      setPresencePenaltyDraft(String(value));
+                      void updateConversationConfig({ presencePenalty: value });
+                    }}
+                    disabled={!activeConversation}
+                  />
+                  <input
+                    type="number"
+                    min="-2"
+                    max="2"
+                    step="0.01"
+                    value={presencePenaltyDraft}
+                    onChange={(event) => setPresencePenaltyDraft(event.target.value)}
+                    onBlur={() => void persistNumericConfig("presencePenalty", presencePenaltyDraft, -2, 2, effectivePresencePenalty)}
+                    onKeyDown={(event) => {
+                      if (event.key === "Enter") {
+                        event.preventDefault();
+                        void persistNumericConfig("presencePenalty", presencePenaltyDraft, -2, 2, effectivePresencePenalty);
+                      }
+                    }}
+                    disabled={!activeConversation}
+                  />
+                </div>
+              </label>
+            </section>
+          )}
         </div>
-      )}
+      </aside>
 
       {showPrompt && promptPreview && (
         <div className="modal-backdrop" role="dialog" aria-modal="true">

@@ -19,7 +19,7 @@ test("normalizeCharacter maps common character card fields", () => {
   });
 
   assert.equal(character.name, "Ada");
-  assert.equal(character.subtitle, "test card");
+  assert.equal(character.subtitle, "");
   assert.equal(character.firstMessage, "Hello");
   assert.equal(character.tags.includes("demo"), true);
   assert.equal(character.tags.includes("职场"), true);
@@ -35,6 +35,17 @@ test("suggestCharacterTags infers common tags from description", () => {
   assert.equal(tags.includes("科幻"), true);
   assert.equal(tags.includes("悬疑"), true);
   assert.equal(tags.includes("原创"), false);
+});
+
+test("suggestCharacterTags adds fandom and franchise tags for known game/anime origins", () => {
+  const tags = suggestCharacterTags({
+    name: "Belle",
+    description: "A heroine from Zenless Zone Zero living in New Eridu.",
+    tags: ["ZZZ"]
+  });
+
+  assert.equal(tags.includes("同人"), true);
+  assert.equal(tags.includes("绝区零"), true);
 });
 
 test("suggestCharacterTags clamps tags to six strong labels", () => {

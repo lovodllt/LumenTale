@@ -1,24 +1,46 @@
 import { ChangeEvent, useEffect, useMemo, useRef, useState } from "react";
-import { Check, Download, Image, Import, Languages, LayoutGrid, List, LoaderCircle, MessageSquarePlus, Plus, Search, SlidersHorizontal, Tags, Trash2, WandSparkles, X } from "lucide-react";
+import {
+  Check,
+  Download,
+  Image,
+  Import,
+  Languages,
+  LoaderCircle,
+  MessageSquarePlus,
+  Play,
+  Plus,
+  Search,
+  SlidersHorizontal,
+  Tags,
+  Trash2,
+  WandSparkles,
+  X
+} from "lucide-react";
 import { useNavigate, useParams } from "react-router-dom";
 import { api, downloadJson } from "../lib/api";
-import type { Asset, Character } from "../lib/types";
+import type { Asset, Character, Conversation, ConversationConfigTemplate, Preset, Provider } from "../lib/types";
 import { useAutoDismissMessage } from "../lib/useAutoDismissMessage";
 import { AssetPickerModal } from "../components/AssetPickerModal";
 import { Avatar } from "../components/Shell";
 import { RichText } from "../components/RichText";
+import { conversationRoute } from "../lib/runtime";
 import characterMoon from "../assets/covers/character-moon.svg";
 import characterEmber from "../assets/covers/character-ember.svg";
 import characterRain from "../assets/covers/character-rain.svg";
+import { formatTime } from "../lib/format";
 
 type CharactersPageProps = {
   characters: Character[];
+  conversations: Conversation[];
   assets: Asset[];
+  knownTags: string[];
+  providers: Provider[];
+  presets: Preset[];
   onCharacterUpdate: (character: Character) => void;
   onRefresh: () => Promise<void>;
 };
 
-const tabs = ["基本信息", "提示词", "开场白"];
+const tabs = ["基本信息", "提示词", "开场白", "默认配置", "存档"];
 const characterCovers = [characterMoon, characterEmber, characterRain];
 const descriptionModes = ["编辑", "预览"] as const;
 const openingModes = ["编辑", "预览"] as const;
@@ -29,24 +51,81 @@ const detailDateFormatter = new Intl.DateTimeFormat("zh-CN", {
   minute: "2-digit"
 });
 
+const defaultContextSettings = {
+  enableSummary: true,
+  enableMemory: true,
+  summaryStyle: "balanced" as const,
+  memoryMode: "auto" as const,
+  maxMemoryItems: 6
+};
+
+const defaultConfigTemplate: ConversationConfigTemplate = {
+  customAvatarUrl: "",
+  userAvatarUrl: "",
+  showUserAvatar: false,
+  backgroundUrl: "",
+  presetId: "",
+  providerId: "",
+  model: "",
+  temperature: 0.7,
+  topP: 0.9,
+  maxTokens: 1024,
+  frequencyPenalty: 0,
+  presencePenalty: 0,
+  promptPrefix: "",
+  promptNotes: "",
+  promptSuffix: "",
+  contextSettings: defaultContextSettings
+};
+
 const formatCharacterDetailTime = (value?: string) => {
   if (!value) return "未记录";
   const date = new Date(value);
   return Number.isNaN(date.getTime()) ? "未记录" : detailDateFormatter.format(date);
 };
 
-export function CharactersPage({ characters, assets, onCharacterUpdate, onRefresh }: CharactersPageProps) {
+const normalizeCharacterDraft = (character: Character | null) =>
+  character
+    ? {
+        ...character,
+        promptPrefix: character.promptPrefix ?? "",
+        promptNotes: character.promptNotes ?? character.personality ?? "",
+        promptSuffix: character.promptSuffix ?? character.scenario ?? "",
+        defaultConversationConfig: {
+          ...defaultConfigTemplate,
+          ...(character.defaultConversationConfig ?? {}),
+          contextSettings: {
+            ...defaultContextSettings,
+            ...(character.defaultConversationConfig?.contextSettings ?? {})
+          }
+        }
+      }
+    : null;
+
+export function CharactersPage({
+  characters,
+  conversations,
+  assets,
+  knownTags,
+  providers,
+  presets,
+  onCharacterUpdate,
+  onRefresh
+}: CharactersPageProps) {
   const { characterId } = useParams();
   const navigate = useNavigate();
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const detailBodyRef = useRef<HTMLDivElement>(null);
   const [query, setQuery] = useState("");
   const [activeTab, setActiveTab] = useState(tabs[0]);
   const selected = characters.find((character) => character.id === characterId);
-  const [draft, setDraft] = useState<Character | null>(selected ?? null);
+  const [draft, setDraft] = useState<Character | null>(normalizeCharacterDraft(selected ?? null));
   const [notice, setNotice] = useAutoDismissMessage();
   const [selectionMode, setSelectionMode] = useState(false);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [showAssetPicker, setShowAssetPicker] = useState(false);
+  const [configAssetPickerOpen, setConfigAssetPickerOpen] = useState(false);
+  const [configAssetTarget, setConfigAssetTarget] = useState<"customAvatarUrl" | "userAvatarUrl" | "backgroundUrl">("customAvatarUrl");
   const [tagInput, setTagInput] = useState("");
   const [tagPickerOpen, setTagPickerOpen] = useState(false);
   const [descriptionMode, setDescriptionMode] = useState<(typeof descriptionModes)[number]>("编辑");
@@ -57,16 +136,6 @@ export function CharactersPage({ characters, assets, onCharacterUpdate, onRefres
   const [translating, setTranslating] = useState(false);
   const lastSavedDraftRef = useRef<string>("");
 
-  const normalizeCharacterDraft = (character: Character | null) =>
-    character
-      ? {
-          ...character,
-          promptPrefix: character.promptPrefix ?? "",
-          promptNotes: character.promptNotes ?? character.personality ?? "",
-          promptSuffix: character.promptSuffix ?? character.scenario ?? ""
-        }
-      : null;
-
   useEffect(() => {
     setDraft(normalizeCharacterDraft(selected ?? null));
   }, [selected?.id]);
@@ -74,6 +143,10 @@ export function CharactersPage({ characters, assets, onCharacterUpdate, onRefres
   useEffect(() => {
     lastSavedDraftRef.current = selected ? JSON.stringify(normalizeCharacterDraft(selected)) : "";
   }, [selected?.id, selected?.updatedAt]);
+
+  useEffect(() => {
+    detailBodyRef.current?.scrollTo({ top: 0, behavior: "auto" });
+  }, [activeTab, draft?.id]);
 
   const filtered = useMemo(
     () =>
@@ -85,14 +158,6 @@ export function CharactersPage({ characters, assets, onCharacterUpdate, onRefres
     [characters, query]
   );
 
-  const knownTags = useMemo(
-    () =>
-      [...new Set(characters.flatMap((character) => character.tags ?? []).filter((tag) => tag !== "原创"))].sort((a, b) =>
-        a.localeCompare(b, "zh-Hans-CN")
-      ),
-    [characters]
-  );
-
   const openCharacter = (character: Character) => {
     setDraft(normalizeCharacterDraft(character));
     setActiveTab(tabs[0]);
@@ -102,12 +167,30 @@ export function CharactersPage({ characters, assets, onCharacterUpdate, onRefres
   const closeCharacter = () => {
     setDraft(null);
     setAvatarLightboxOpen(false);
+    setTagPickerOpen(false);
     navigate("/characters");
   };
 
   const updateDraft = (field: keyof Character) => (event: ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) => {
     if (!draft) return;
     setDraft({ ...draft, [field]: event.target.value });
+  };
+
+  const updateDefaultConfig = (patch: Partial<ConversationConfigTemplate>) => {
+    if (!draft) return;
+    setDraft({
+      ...draft,
+      defaultConversationConfig: {
+        ...defaultConfigTemplate,
+        ...(draft.defaultConversationConfig ?? {}),
+        ...patch,
+        contextSettings: {
+          ...defaultContextSettings,
+          ...(draft.defaultConversationConfig?.contextSettings ?? {}),
+          ...(patch.contextSettings ?? {})
+        }
+      }
+    });
   };
 
   useEffect(() => {
@@ -118,9 +201,10 @@ export function CharactersPage({ characters, assets, onCharacterUpdate, onRefres
       try {
         setSavingDraft(true);
         const updated = await api.saveCharacter(draft);
-        lastSavedDraftRef.current = JSON.stringify(normalizeCharacterDraft(updated));
+        const normalized = normalizeCharacterDraft(updated);
+        lastSavedDraftRef.current = JSON.stringify(normalized);
         onCharacterUpdate(updated);
-        setDraft(normalizeCharacterDraft(updated));
+        setDraft(normalized);
       } finally {
         setSavingDraft(false);
       }
@@ -132,7 +216,7 @@ export function CharactersPage({ characters, assets, onCharacterUpdate, onRefres
     if (!draft) return;
     const updated = await api.saveCharacter({ ...draft, tags: nextTags });
     onCharacterUpdate(updated);
-    setDraft(updated);
+    setDraft(normalizeCharacterDraft(updated));
     return updated;
   };
 
@@ -161,17 +245,13 @@ export function CharactersPage({ characters, assets, onCharacterUpdate, onRefres
     try {
       const updated = await api.autoTagCharacter(draft.id);
       onCharacterUpdate(updated);
-      setDraft(normalizeCharacterDraft(updated));
-      lastSavedDraftRef.current = JSON.stringify(normalizeCharacterDraft(updated));
+      const normalized = normalizeCharacterDraft(updated);
+      setDraft(normalized);
+      lastSavedDraftRef.current = JSON.stringify(normalized);
       setNotice("已根据简介补全标签");
     } finally {
       setAutoTagging(false);
     }
-  };
-
-  const openTagPicker = () => {
-    if (!draft) return;
-    setTagPickerOpen(true);
   };
 
   const translateCharacter = async () => {
@@ -180,8 +260,9 @@ export function CharactersPage({ characters, assets, onCharacterUpdate, onRefres
     try {
       const updated = await api.translateCharacter(draft.id);
       onCharacterUpdate(updated);
-      setDraft(normalizeCharacterDraft(updated));
-      lastSavedDraftRef.current = JSON.stringify(normalizeCharacterDraft(updated));
+      const normalized = normalizeCharacterDraft(updated);
+      setDraft(normalized);
+      lastSavedDraftRef.current = JSON.stringify(normalized);
       setNotice("已翻译角色名称与简介");
     } finally {
       setTranslating(false);
@@ -190,9 +271,12 @@ export function CharactersPage({ characters, assets, onCharacterUpdate, onRefres
 
   const startConversation = async () => {
     if (!draft) return;
-    const conversation = await api.createConversation({ characterId: draft.id });
+    const conversation = await api.createConversation({
+      characterId: draft.id,
+      config: draft.defaultConversationConfig
+    });
     await onRefresh();
-    navigate(`/chat/${conversation.id}`);
+    navigate(conversationRoute(conversation, [draft, ...characters.filter((item) => item.id !== draft.id)], []));
   };
 
   const exportCharacter = async () => {
@@ -261,18 +345,96 @@ export function CharactersPage({ characters, assets, onCharacterUpdate, onRefres
       knownTags.filter((tag) =>
         !draft?.tags.includes(tag) &&
         (!tagInput.trim() || tag.toLowerCase().includes(tagInput.trim().toLowerCase()))
-      ).slice(0, 12),
+      ),
     [draft?.tags, knownTags, tagInput]
   );
   const updatedAtLabel = formatCharacterDetailTime(draft?.updatedAt);
+  const characterConversations = useMemo(
+    () =>
+      conversations
+        .filter((conversation) => conversation.characterId === draft?.id)
+        .sort((a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime()),
+    [conversations, draft?.id]
+  );
+  const latestConversation = characterConversations[0];
+
+  const openConversationRecord = (conversation: Conversation) => {
+    navigate(conversationRoute(conversation, characters, []));
+  };
+
+  const createNewConversationRecord = async () => {
+    if (!draft) return;
+    const conversation = await api.createConversation({
+      characterId: draft.id,
+      config: draft.defaultConversationConfig
+    });
+    await onRefresh();
+    navigate(conversationRoute(conversation, [draft, ...characters.filter((item) => item.id !== draft.id)], []));
+  };
+
+  const deleteConversationRecord = async (conversation: Conversation) => {
+    const confirmed = window.confirm(`删除存档「${conversation.title}」？`);
+    if (!confirmed) return;
+    await api.deleteConversation(conversation.id);
+    await onRefresh();
+    setNotice("已删除存档");
+  };
+
+  const exportConversationRecord = async (conversation: Conversation) => {
+    await api.exportConversation(conversation.id, `${conversation.title || draft?.name || "conversation"}.conversation.json`);
+  };
+
+  const renameConversationRecord = async (conversation: Conversation) => {
+    const nextTitle = window.prompt("输入新的存档名称", conversation.title);
+    if (!nextTitle || nextTitle.trim() === conversation.title) return;
+    await api.updateConversation(conversation.id, { title: nextTitle.trim() });
+    await onRefresh();
+    setNotice("已重命名存档");
+  };
+
+  const config = {
+    ...defaultConfigTemplate,
+    ...(draft?.defaultConversationConfig ?? {}),
+    contextSettings: {
+      ...defaultContextSettings,
+      ...(draft?.defaultConversationConfig?.contextSettings ?? {})
+    }
+  };
+
+  const activePreset = presets.find((preset) => preset.id === config.presetId) ?? presets.find((preset) => preset.active) ?? presets[0];
+  const effectiveProviderId = config.providerId || activePreset?.providerId || "";
+
+  const renderConfigAssetSummary = (label: string, key: "customAvatarUrl" | "userAvatarUrl" | "backgroundUrl") => (
+    <article className="character-config-asset-card">
+      <div>
+        <strong>{label}</strong>
+        <small>{config[key] ? "已设置" : "未设置"}</small>
+      </div>
+      <div className="button-row">
+        <button
+          className="ghost-button"
+          type="button"
+          onClick={() => {
+            setConfigAssetTarget(key);
+            setConfigAssetPickerOpen(true);
+          }}
+        >
+          选择
+        </button>
+        <button className="ghost-button" type="button" onClick={() => updateDefaultConfig({ [key]: "" })} disabled={!config[key]}>
+          清除
+        </button>
+      </div>
+    </article>
+  );
 
   return (
-    <div className="collection-page">
-      <section className="library-main">
-        <div className="section-head">
+    <div className="collection-page characters-page-refined">
+      <section className="library-main characters-library-main">
+        <div className="section-head characters-head">
           <div>
             <h2>角色卡</h2>
-            <p>单角色玩法入口。卡片只展示封面和名字，详情在悬浮窗里编辑。</p>
+            <p>本地角色库。卡片只保留封面和名称，具体编辑、默认配置和私有存档都收进详情窗。</p>
           </div>
           <div className="button-row">
             {selectionMode ? (
@@ -280,7 +442,13 @@ export function CharactersPage({ characters, assets, onCharacterUpdate, onRefres
                 <button className="danger-button" onClick={removeSelected} disabled={selectedIds.length === 0}>
                   <Trash2 size={16} /> 删除选中
                 </button>
-                <button className="ghost-button" onClick={() => { setSelectionMode(false); setSelectedIds([]); }}>
+                <button
+                  className="ghost-button"
+                  onClick={() => {
+                    setSelectionMode(false);
+                    setSelectedIds([]);
+                  }}
+                >
                   取消
                 </button>
               </>
@@ -308,54 +476,62 @@ export function CharactersPage({ characters, assets, onCharacterUpdate, onRefres
         </div>
         {notice && !draft && <div className="inline-notice">{notice}</div>}
 
-        <div className="filterbar">
+        <div className="filterbar characters-filterbar">
           <label>
             <Search size={16} />
-            <input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="搜索角色..." />
+            <input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="搜索角色名称或标签..." />
           </label>
-          <button className="icon-button" title="网格">
-            <LayoutGrid size={16} />
-          </button>
-          <button className="icon-button" title="列表">
-            <List size={16} />
-          </button>
         </div>
 
-        <div className="character-grid">
-          {filtered.map((character, index) => (
-            <button
-              className={`collection-card ${character.id === selected?.id ? "active" : ""} ${selectedIds.includes(character.id) ? "item-selected" : ""}`}
-              key={character.id}
-              onClick={() => (selectionMode ? toggleSelected(character.id) : openCharacter(character))}
-            >
-              {selectionMode && (
-                <span className={`selection-indicator ${selectedIds.includes(character.id) ? "active" : ""}`}>
-                  {selectedIds.includes(character.id) && <Check size={14} />}
-                </span>
-              )}
-              <div className="collection-cover" style={{ background: character.avatarColor }}>
-                <img src={character.avatarUrl ?? characterCovers[index % characterCovers.length]} alt="" />
-              </div>
-              <strong>{character.name}</strong>
-            </button>
-          ))}
+        <div className="character-grid characters-explore-grid">
+          {filtered.map((character, index) => {
+            const active = selectedIds.includes(character.id);
+            const cover = character.avatarUrl ?? characterCovers[index % characterCovers.length];
+            return (
+              <button
+                className={`collection-card explore-like-character-card ${character.id === selected?.id ? "active" : ""} ${active ? "item-selected" : ""}`}
+                key={character.id}
+                onClick={() => (selectionMode ? toggleSelected(character.id) : openCharacter(character))}
+                type="button"
+              >
+                {selectionMode && (
+                  <span className={`selection-indicator ${active ? "active" : ""}`}>
+                    {active && <Check size={14} />}
+                  </span>
+                )}
+                <div className="explore-card-media character-card-media">
+                  <div className="explore-thumb collection-cover character-cover-frame" style={{ background: character.avatarColor }}>
+                    <img src={cover} alt="" />
+                    <div className="explore-card-overlay" />
+                    <div className="explore-card-copy character-card-copy">
+                      <strong>{character.name}</strong>
+                    </div>
+                  </div>
+                </div>
+              </button>
+            );
+          })}
         </div>
       </section>
 
       {draft && (
         <div className="modal-backdrop" role="dialog" aria-modal="true">
-          <section className="floating-detail character-detail">
-            <div className="detail-title">
+          <section className="floating-detail character-detail character-detail-refined">
+            <div className="detail-title character-detail-titlebar">
               <div className="detail-title-copy character-hero-copy">
                 <span className="library-kicker">角色卡</span>
                 <div className="character-hero-heading">
                   <h2>{draft.name}</h2>
+                  <p className="character-detail-subcopy">角色维护、默认配置和本地存档都在这里处理。</p>
                 </div>
               </div>
-              <div className="button-row character-detail-actions">
-                <div className="button-row character-action-cluster">
-                  <button className="primary-button" onClick={startConversation}>
-                    <MessageSquarePlus size={16} /> 开始聊天
+              <div className="button-row character-detail-actions refined">
+                <div className="button-row character-action-cluster primary-actions">
+                  <button className="primary-button" onClick={createNewConversationRecord}>
+                    <MessageSquarePlus size={16} /> 新建存档
+                  </button>
+                  <button className="ghost-button" onClick={() => latestConversation && openConversationRecord(latestConversation)} disabled={!latestConversation}>
+                    <Play size={16} /> 继续上次
                   </button>
                   <button className="ghost-button" onClick={exportCharacter}>
                     <Download size={16} /> 导出
@@ -364,16 +540,22 @@ export function CharactersPage({ characters, assets, onCharacterUpdate, onRefres
                     <Trash2 size={16} /> 删除
                   </button>
                 </div>
-                <div className="button-row character-action-cluster compact">
-                  <button className="icon-button" type="button" onClick={() => setShowAssetPicker(true)} title="更换图片">
-                    <Image size={17} />
-                  </button>
-                  <button className="icon-button" type="button" onClick={autoTag} title="将调用当前预设模型进行自动标签" disabled={autoTagging}>
-                    {autoTagging ? <LoaderCircle size={17} className="message-loading-icon" /> : <WandSparkles size={17} />}
-                  </button>
-                  <button className="icon-button" type="button" onClick={translateCharacter} title="将调用当前预设模型进行翻译" disabled={translating}>
-                    {translating ? <LoaderCircle size={17} className="message-loading-icon" /> : <Languages size={17} />}
-                  </button>
+                <div className="button-row character-action-cluster compact icon-actions">
+                  <span className="button-tooltip-anchor" data-tooltip="更换头像" data-tooltip-direction="bottom">
+                    <button className="icon-button" type="button" onClick={() => setShowAssetPicker(true)}>
+                      <Image size={17} />
+                    </button>
+                  </span>
+                  <span className="button-tooltip-anchor" data-tooltip="将调用预设模型进行自动标签" data-tooltip-direction="bottom">
+                    <button className="icon-button" type="button" onClick={autoTag} disabled={autoTagging}>
+                      {autoTagging ? <LoaderCircle size={17} className="message-loading-icon" /> : <WandSparkles size={17} />}
+                    </button>
+                  </span>
+                  <span className="button-tooltip-anchor" data-tooltip="将调用预设模型进行翻译" data-tooltip-direction="bottom">
+                    <button className="icon-button" type="button" onClick={translateCharacter} disabled={translating}>
+                      {translating ? <LoaderCircle size={17} className="message-loading-icon" /> : <Languages size={17} />}
+                    </button>
+                  </span>
                   <button className="icon-button" onClick={closeCharacter} title="关闭">
                     <X size={17} />
                   </button>
@@ -381,7 +563,7 @@ export function CharactersPage({ characters, assets, onCharacterUpdate, onRefres
               </div>
             </div>
 
-            <div className="tabs">
+            <div className="tabs character-tabs-refined">
               {tabs.map((tab) => (
                 <button className={tab === activeTab ? "active" : ""} key={tab} onClick={() => setActiveTab(tab)}>
                   {tab}
@@ -394,11 +576,11 @@ export function CharactersPage({ characters, assets, onCharacterUpdate, onRefres
               {savingDraft && <div className="inline-notice modal-inline-notice saving-inline-notice">正在保存修改…</div>}
             </div>
 
-            <div className="detail-body">
+            <div className="detail-body character-detail-body-refined" ref={detailBodyRef}>
               {activeTab === "基本信息" && (
-                <div className="overview-layout character-overview-layout">
-                  <div className="overview-side character-overview-side">
-                    <section className="character-side-card character-portrait-card">
+                <div className="overview-layout character-overview-layout refined-overview-layout">
+                  <div className="overview-side character-overview-side refined-side-column">
+                    <section className="character-side-card character-portrait-card refined-portrait-card">
                       <button
                         className="character-avatar-button"
                         type="button"
@@ -408,7 +590,7 @@ export function CharactersPage({ characters, assets, onCharacterUpdate, onRefres
                         <Avatar name={draft.name} color={draft.avatarColor} imageUrl={draft.avatarUrl} />
                       </button>
                     </section>
-                    <div className="character-side-card tag-editor-card tag-editor-inline character-tag-rail">
+                    <div className="character-side-card tag-editor-card tag-editor-inline character-tag-rail refined-tag-rail">
                       <div className="tag-flow-shell">
                         {draft.tags.map((tag) => (
                           <button className="tag-pill-button" key={tag} type="button" onClick={() => removeTag(tag)}>
@@ -416,14 +598,14 @@ export function CharactersPage({ characters, assets, onCharacterUpdate, onRefres
                             <X size={12} />
                           </button>
                         ))}
-                        <button className="tag-picker-trigger tag-picker-inline-trigger" type="button" onClick={openTagPicker} title="添加标签">
+                        <button className="tag-picker-trigger tag-picker-inline-trigger" type="button" onClick={() => setTagPickerOpen(true)} title="添加标签">
                           <Plus size={12} />
                         </button>
                       </div>
                       {tagPickerOpen && (
                         <div className="tag-picker-panel">
                           <div className="tag-picker-composer">
-                            <details className="tag-picker-library">
+                            <details className="tag-picker-library" open>
                               <summary className="tag-picker-library-toggle">
                                 <span>已有标签</span>
                                 <strong>{filteredKnownTags.length}</strong>
@@ -436,8 +618,7 @@ export function CharactersPage({ characters, assets, onCharacterUpdate, onRefres
                                       className="tag-suggestion-pill"
                                       type="button"
                                       onClick={() => {
-                                        if (!draft) return;
-                                        if (draft.tags.includes(tag)) return;
+                                        if (!draft || draft.tags.includes(tag)) return;
                                         void persistTags([...draft.tags, tag]);
                                         setTagInput("");
                                         setNotice("已添加标签");
@@ -483,12 +664,23 @@ export function CharactersPage({ characters, assets, onCharacterUpdate, onRefres
                         <strong>{updatedAtLabel}</strong>
                       </article>
                     </section>
+                    {draft.source && (draft.source.name || draft.source.url) ? (
+                      <section className="character-side-card character-source-side-card">
+                        <div className="character-panel-head compact">
+                          <strong>来源</strong>
+                        </div>
+                        <div className="character-source-copy muted">
+                          <strong>{draft.source.name || "外部导入"}</strong>
+                          {draft.source.url && <p>{draft.source.url}</p>}
+                        </div>
+                      </section>
+                    ) : null}
                   </div>
-                  <div className="form-grid one character-main-column">
+                  <div className="form-grid one character-main-column refined-main-column">
                     <section className="character-tab-panel character-identity-panel">
                       <div className="character-identity-grid compact">
                         <label>
-                          名称
+                          <span className="section-label">名称</span>
                           <input className="character-name-input" value={draft.name} onChange={updateDraft("name")} />
                         </label>
                       </div>
@@ -510,9 +702,9 @@ export function CharactersPage({ characters, assets, onCharacterUpdate, onRefres
                         </div>
                       </div>
                       {descriptionMode === "编辑" ? (
-                        <textarea className="collapsible-textarea spacious-textarea" value={draft.description} onChange={updateDraft("description")} />
+                        <textarea className="collapsible-textarea spacious-textarea refined-editor-textarea" value={draft.description} onChange={updateDraft("description")} />
                       ) : (
-                        <div className="character-rich-preview scroll-preview description-preview">
+                        <div className="character-rich-preview scroll-preview description-preview refined-rich-panel">
                           <RichText content={draft.description} className="rich-copy" />
                         </div>
                       )}
@@ -520,30 +712,26 @@ export function CharactersPage({ characters, assets, onCharacterUpdate, onRefres
                   </div>
                 </div>
               )}
+
               {activeTab === "提示词" && (
-                <div className="form-grid one">
+                <div className="form-grid one character-config-stack">
                   <section className="character-tab-panel">
-                    <div className="character-panel-head">
-                      <strong>前置词</strong>
-                    </div>
-                    <textarea className="prompt-textarea" value={draft.promptPrefix ?? ""} onChange={updateDraft("promptPrefix")} />
+                    <div className="character-panel-head"><strong>前置词</strong></div>
+                    <textarea className="prompt-textarea refined-editor-textarea" value={draft.promptPrefix ?? ""} onChange={updateDraft("promptPrefix")} />
                   </section>
                   <section className="character-tab-panel">
-                    <div className="character-panel-head">
-                      <strong>核心提示词</strong>
-                    </div>
-                    <textarea className="prompt-textarea prompt-textarea-main" value={draft.promptNotes ?? draft.personality ?? ""} onChange={updateDraft("promptNotes")} />
+                    <div className="character-panel-head"><strong>核心提示词</strong></div>
+                    <textarea className="prompt-textarea prompt-textarea-main refined-editor-textarea" value={draft.promptNotes ?? draft.personality ?? ""} onChange={updateDraft("promptNotes")} />
                   </section>
                   <section className="character-tab-panel">
-                    <div className="character-panel-head">
-                      <strong>后置词</strong>
-                    </div>
-                    <textarea className="prompt-textarea" value={draft.promptSuffix ?? draft.scenario ?? ""} onChange={updateDraft("promptSuffix")} />
+                    <div className="character-panel-head"><strong>后置词</strong></div>
+                    <textarea className="prompt-textarea refined-editor-textarea" value={draft.promptSuffix ?? draft.scenario ?? ""} onChange={updateDraft("promptSuffix")} />
                   </section>
                 </div>
               )}
+
               {activeTab === "开场白" && (
-                <div className="entry-stack character-tab-panel">
+                <div className="entry-stack character-tab-panel character-opening-panel">
                   <div className="character-panel-head">
                     <strong>开场白</strong>
                     <div className="button-row description-mode-toggle">
@@ -560,11 +748,222 @@ export function CharactersPage({ characters, assets, onCharacterUpdate, onRefres
                     </div>
                   </div>
                   {openingMode === "编辑" ? (
-                    <textarea className="tall-textarea spacious-textarea" value={draft.firstMessage} onChange={updateDraft("firstMessage")} />
+                    <textarea className="tall-textarea spacious-textarea refined-editor-textarea" value={draft.firstMessage} onChange={updateDraft("firstMessage")} />
                   ) : (
-                    <div className="character-rich-preview scroll-preview opening-preview">
+                    <div className="character-rich-preview scroll-preview opening-preview refined-rich-panel">
                       <RichText content={draft.firstMessage} className="rich-copy" />
                     </div>
+                  )}
+                </div>
+              )}
+
+              {activeTab === "默认配置" && (
+                <div className="form-grid one character-config-stack">
+                  <section className="character-tab-panel character-default-config-intro">
+                    <div className="character-panel-head compact">
+                      <strong>新建存档默认配置</strong>
+                    </div>
+                    <p>这里配置的是从这个角色新建存档时自动继承的默认值。已有存档不会被回写。</p>
+                  </section>
+
+                  <section className="character-tab-panel">
+                    <div className="character-panel-head"><strong>外观与资源</strong></div>
+                    <div className="character-config-asset-grid">
+                      {renderConfigAssetSummary("角色头像", "customAvatarUrl")}
+                      {renderConfigAssetSummary("用户头像", "userAvatarUrl")}
+                      {renderConfigAssetSummary("聊天背景", "backgroundUrl")}
+                    </div>
+                    <label className="character-config-switch">
+                      <span>显示用户头像</span>
+                      <input
+                        type="checkbox"
+                        checked={Boolean(config.showUserAvatar)}
+                        onChange={(event) => updateDefaultConfig({ showUserAvatar: event.target.checked })}
+                      />
+                    </label>
+                  </section>
+
+                  <section className="character-tab-panel">
+                    <div className="character-panel-head"><strong>模型与参数</strong></div>
+                    <label className="range-line">
+                      预设
+                      <select value={config.presetId ?? ""} onChange={(event) => updateDefaultConfig({ presetId: event.target.value })}>
+                        <option value="">使用系统默认预设</option>
+                        {presets.map((item) => (
+                          <option key={item.id} value={item.id}>{item.name}</option>
+                        ))}
+                      </select>
+                    </label>
+                    <label className="range-line">
+                      渠道
+                      <select value={effectiveProviderId} onChange={(event) => updateDefaultConfig({ providerId: event.target.value })}>
+                        <option value="">跟随预设</option>
+                        {providers.map((item) => (
+                          <option key={item.id} value={item.id}>{item.name}</option>
+                        ))}
+                      </select>
+                    </label>
+                    <label className="range-line">
+                      模型标识
+                      <input type="text" value={config.model ?? ""} onChange={(event) => updateDefaultConfig({ model: event.target.value })} placeholder="例如 gpt-5.4-mini" />
+                    </label>
+                    <label className="range-line">
+                      <div className="range-head"><span>温度</span><strong>{Number(config.temperature ?? 0.7).toFixed(2)}</strong></div>
+                      <div className="range-control">
+                        <input type="range" min="0" max="1" step="0.01" value={config.temperature ?? 0.7} onChange={(event) => updateDefaultConfig({ temperature: Number(event.target.value) })} />
+                        <input type="number" min="0" max="1" step="0.01" value={config.temperature ?? 0.7} onChange={(event) => updateDefaultConfig({ temperature: Number(event.target.value) })} />
+                      </div>
+                    </label>
+                    <label className="range-line">
+                      <div className="range-head"><span>Top P</span><strong>{Number(config.topP ?? 0.9).toFixed(2)}</strong></div>
+                      <div className="range-control">
+                        <input type="range" min="0" max="1" step="0.01" value={config.topP ?? 0.9} onChange={(event) => updateDefaultConfig({ topP: Number(event.target.value) })} />
+                        <input type="number" min="0" max="1" step="0.01" value={config.topP ?? 0.9} onChange={(event) => updateDefaultConfig({ topP: Number(event.target.value) })} />
+                      </div>
+                    </label>
+                    <label className="range-line">
+                      <div className="range-head"><span>最大回复长度</span><strong>{config.maxTokens ?? 1024}</strong></div>
+                      <div className="range-control">
+                        <input type="range" min="128" max="8192" step="64" value={config.maxTokens ?? 1024} onChange={(event) => updateDefaultConfig({ maxTokens: Number(event.target.value) })} />
+                        <input type="number" min="128" max="8192" step="64" value={config.maxTokens ?? 1024} onChange={(event) => updateDefaultConfig({ maxTokens: Number(event.target.value) })} />
+                      </div>
+                    </label>
+                    <label className="range-line">
+                      <div className="range-head"><span>Frequency Penalty</span><strong>{Number(config.frequencyPenalty ?? 0).toFixed(2)}</strong></div>
+                      <div className="range-control">
+                        <input type="range" min="-2" max="2" step="0.01" value={config.frequencyPenalty ?? 0} onChange={(event) => updateDefaultConfig({ frequencyPenalty: Number(event.target.value) })} />
+                        <input type="number" min="-2" max="2" step="0.01" value={config.frequencyPenalty ?? 0} onChange={(event) => updateDefaultConfig({ frequencyPenalty: Number(event.target.value) })} />
+                      </div>
+                    </label>
+                    <label className="range-line">
+                      <div className="range-head"><span>Presence Penalty</span><strong>{Number(config.presencePenalty ?? 0).toFixed(2)}</strong></div>
+                      <div className="range-control">
+                        <input type="range" min="-2" max="2" step="0.01" value={config.presencePenalty ?? 0} onChange={(event) => updateDefaultConfig({ presencePenalty: Number(event.target.value) })} />
+                        <input type="number" min="-2" max="2" step="0.01" value={config.presencePenalty ?? 0} onChange={(event) => updateDefaultConfig({ presencePenalty: Number(event.target.value) })} />
+                      </div>
+                    </label>
+                  </section>
+
+                  <section className="character-tab-panel">
+                    <div className="character-panel-head"><strong>提示词覆盖</strong></div>
+                    <label className="range-line">
+                      前置词
+                      <textarea className="prompt-textarea refined-editor-textarea" value={config.promptPrefix ?? ""} onChange={(event) => updateDefaultConfig({ promptPrefix: event.target.value })} />
+                    </label>
+                    <label className="range-line">
+                      提示词
+                      <textarea className="prompt-textarea prompt-textarea-main refined-editor-textarea" value={config.promptNotes ?? ""} onChange={(event) => updateDefaultConfig({ promptNotes: event.target.value })} />
+                    </label>
+                    <label className="range-line">
+                      后置词
+                      <textarea className="prompt-textarea refined-editor-textarea" value={config.promptSuffix ?? ""} onChange={(event) => updateDefaultConfig({ promptSuffix: event.target.value })} />
+                    </label>
+                  </section>
+
+                  <section className="character-tab-panel">
+                    <div className="character-panel-head"><strong>上下文设置</strong></div>
+                    <div className="character-config-switch-grid">
+                      <label className="character-config-switch">
+                        <span>启用摘要</span>
+                        <input
+                          type="checkbox"
+                          checked={Boolean(config.contextSettings?.enableSummary)}
+                          onChange={(event) =>
+                            updateDefaultConfig({
+                              contextSettings: {
+                                ...config.contextSettings,
+                                enableSummary: event.target.checked
+                              }
+                            })
+                          }
+                        />
+                      </label>
+                      <label className="character-config-switch">
+                        <span>启用长期记忆</span>
+                        <input
+                          type="checkbox"
+                          checked={Boolean(config.contextSettings?.enableMemory)}
+                          onChange={(event) =>
+                            updateDefaultConfig({
+                              contextSettings: {
+                                ...config.contextSettings,
+                                enableMemory: event.target.checked
+                              }
+                            })
+                          }
+                        />
+                      </label>
+                    </div>
+                    <label className="range-line">
+                      最大记忆条数
+                      <div className="range-control">
+                        <input
+                          type="range"
+                          min="1"
+                          max="20"
+                          step="1"
+                          value={config.contextSettings?.maxMemoryItems ?? 6}
+                          onChange={(event) =>
+                            updateDefaultConfig({
+                              contextSettings: {
+                                ...config.contextSettings,
+                                maxMemoryItems: Number(event.target.value)
+                              }
+                            })
+                          }
+                        />
+                        <input
+                          type="number"
+                          min="1"
+                          max="20"
+                          step="1"
+                          value={config.contextSettings?.maxMemoryItems ?? 6}
+                          onChange={(event) =>
+                            updateDefaultConfig({
+                              contextSettings: {
+                                ...config.contextSettings,
+                                maxMemoryItems: Number(event.target.value)
+                              }
+                            })
+                          }
+                        />
+                      </div>
+                    </label>
+                  </section>
+                </div>
+              )}
+
+              {activeTab === "存档" && (
+                <div className="entry-stack character-tab-panel character-save-panel">
+                  <div className="character-panel-head">
+                    <strong>角色存档</strong>
+                    <div className="button-row">
+                      <button className="primary-button" type="button" onClick={createNewConversationRecord}>
+                        <Plus size={14} /> 新建存档
+                      </button>
+                    </div>
+                  </div>
+                  {characterConversations.length > 0 ? (
+                    <div className="save-list embedded-save-list character-save-list-refined">
+                      {characterConversations.map((conversation) => (
+                        <article className="save-row save-row-card" key={conversation.id}>
+                          <button type="button" className="save-row-main" onClick={() => openConversationRecord(conversation)}>
+                            <div>
+                              <strong>{conversation.title}</strong>
+                              <span>{conversation.runtimeState?.phase === "intro" ? "介绍阶段" : "聊天阶段"} · {conversation.messages.length} 条消息</span>
+                            </div>
+                            <small>{formatTime(conversation.updatedAt)}</small>
+                          </button>
+                          <div className="button-row save-row-actions">
+                            <button className="ghost-button" type="button" onClick={() => renameConversationRecord(conversation)}>重命名</button>
+                            <button className="ghost-button" type="button" onClick={() => exportConversationRecord(conversation)}>导出</button>
+                            <button className="danger-button" type="button" onClick={() => void deleteConversationRecord(conversation)}>删除</button>
+                          </div>
+                        </article>
+                      ))}
+                    </div>
+                  ) : (
+                    <div className="empty-inline character-saves-empty">这个角色还没有本地存档。</div>
                   )}
                 </div>
               )}
@@ -594,7 +993,7 @@ export function CharactersPage({ characters, assets, onCharacterUpdate, onRefres
         assets={avatarAssets}
         isOpen={showAssetPicker}
         title="选择角色头像"
-        emptyText="还没有可用头像，先在聊天页上传一张图片。"
+        emptyText="还没有可用头像，先在素材库上传一张图片。"
         onClose={() => setShowAssetPicker(false)}
         onUpload={() => {
           setShowAssetPicker(false);
@@ -607,6 +1006,18 @@ export function CharactersPage({ characters, assets, onCharacterUpdate, onRefres
         }}
       />
 
+      <AssetPickerModal
+        assets={avatarAssets}
+        isOpen={configAssetPickerOpen}
+        title="选择默认会话资源"
+        emptyText="还没有可用资源，先在素材库上传图片。"
+        onClose={() => setConfigAssetPickerOpen(false)}
+        onUpload={() => setConfigAssetPickerOpen(false)}
+        onSelect={(asset) => {
+          updateDefaultConfig({ [configAssetTarget]: asset.url });
+          setConfigAssetPickerOpen(false);
+        }}
+      />
     </div>
   );
 }
