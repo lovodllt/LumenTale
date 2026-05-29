@@ -216,6 +216,8 @@ const main = async () => {
   const successfulManifestEntries = successfulEntries.sort((left, right) => left.name.localeCompare(right.name, "zh-Hans-CN"));
   const cards = [];
   for (const entry of successfulManifestEntries) {
+    const imagePath = getExploreImageDiskPath(entry.source, entry.id);
+    const imageFile = path.relative(path.dirname(exploreLibraryIndexPath), imagePath).replace(/\\/g, "/");
     const card = buildExploreCardRecord({
       source: entry.source,
       id: entry.id,
@@ -233,7 +235,7 @@ const main = async () => {
       downloadUrl: entry.downloadUrl,
       imported: false
     });
-    await writeExploreCardRecord(card);
+    const cardPath = await writeExploreCardRecord(card);
     cards.push(
       buildExploreIndexEntry(card, {
         source: entry.source,
@@ -242,7 +244,9 @@ const main = async () => {
         sourceUrl: entry.sourceUrl,
         license: entry.license,
         adult: entry.adult === true,
-        warnings: entry.warnings ?? []
+        warnings: entry.warnings ?? [],
+        cardFile: path.relative(path.dirname(exploreLibraryIndexPath), cardPath).replace(/\\/g, "/"),
+        imageFile
       })
     );
   }

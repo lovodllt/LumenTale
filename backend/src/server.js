@@ -667,10 +667,10 @@ const hasIncompleteExploreIndexEntries = () => {
   return exploreLocalIndex.cards.slice(0, 8).some((entry) => {
     const id = String(entry?.id ?? "").trim();
     const name = String(entry?.name ?? "").trim();
-    const description = String(entry?.description ?? "").trim();
     const cardSummary = String(entry?.cardSummary ?? "").trim();
     const imageFile = String(entry?.imageFile ?? "").trim();
-    return !id || !name || !description || !cardSummary || !imageFile;
+    const cardFile = String(entry?.cardFile ?? "").trim();
+    return !id || !name || !cardSummary || !imageFile || !cardFile;
   });
 };
 
@@ -808,36 +808,25 @@ const getLocalExploreEntry = async (source, id) => {
 
 const buildLocalExploreListItem = (snapshot, indexEntry) => {
   const repositorySource = mapExploreEntryToRepositoryUrls(indexEntry);
-  const displayFields = buildCardDisplayFields({
-    name: indexEntry?.name,
-    cardName: indexEntry?.cardName || indexEntry?.name,
-    description: indexEntry?.description,
-    originalDescription: indexEntry?.originalDescription,
-    type: indexEntry?.type,
-    summaryLimit: 92
-  });
-
   return {
     id: String(indexEntry?.id ?? "").trim(),
     source: "library",
-    sourceLabel: "library",
     type: String(indexEntry?.type ?? "character").trim() === "worldbook" ? "worldbook" : "character",
-    name: displayFields.name,
-    originalName: String(indexEntry?.originalName ?? "").trim(),
-    cardName: displayFields.cardName,
-    author: String(indexEntry?.author ?? "").trim(),
-    description: String(indexEntry?.description ?? "").trim(),
-    cardSummary: String(indexEntry?.cardSummary ?? "").trim() || displayFields.cardSummary,
-    originalDescription: String(indexEntry?.originalDescription ?? "").trim(),
+    name: String(indexEntry?.name ?? "").trim(),
+    cardName: String(indexEntry?.name ?? "").trim(),
+    author: "",
+    description: String(indexEntry?.cardSummary ?? "").trim(),
+    cardSummary: String(indexEntry?.cardSummary ?? "").trim(),
+    originalDescription: "",
     tags: Array.isArray(indexEntry?.tags) ? indexEntry.tags : [],
     thumbnailUrl: getManifestImageUrl("library", indexEntry.id, "full"),
     imageUrl: getManifestImageUrl("library", indexEntry.id, "full"),
-    adult: indexEntry?.adult === true,
-    warnings: Array.isArray(indexEntry?.warnings) ? indexEntry.warnings : [],
-    license: String(indexEntry?.license ?? "").trim(),
-    sourceUrl: String(indexEntry?.sourceUrl ?? "").trim(),
-    openSourceUrl: repositorySource?.blobUrl || String(indexEntry?.sourceUrl ?? "").trim(),
-    downloadUrl: String(indexEntry?.downloadUrl ?? "").trim(),
+    adult: false,
+    warnings: [],
+    license: "",
+    sourceUrl: "",
+    openSourceUrl: repositorySource?.blobUrl || "",
+    downloadUrl: "",
     imported: isLocalExploreEntryImported(snapshot, indexEntry)
   };
 };
@@ -958,11 +947,7 @@ const searchLocalExploreEntries = async (snapshot, { query = "", source = "all",
 
     const haystack = [
       entry.name,
-      entry.author,
-      entry.description,
-      entry.originalDescription,
-      entry.sourceLabel,
-      entry.sourceUrl,
+      entry.cardSummary,
       ...entry.tags
     ]
       .join("\n")

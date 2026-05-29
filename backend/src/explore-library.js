@@ -865,24 +865,23 @@ export const buildExploreCardRecord = ({
   };
 };
 
-export const buildExploreIndexEntry = (card) => ({
-  id: String(card?.id ?? "").trim(),
-  source: "library",
-  sourceLabel: "library",
-  type: String(card?.type ?? "character").trim() === "worldbook" ? "worldbook" : "character",
-  name: String(card?.name ?? "").trim(),
-  originalName: String(card?.originalName ?? "").trim(),
-  cardName: String(card?.name ?? "").trim(),
-  author: String(card?.author ?? "").trim(),
-  description: String(card?.description ?? "").trim(),
-  cardSummary: String(card?.cardSummary ?? "").trim(),
-  originalDescription: String(card?.originalDescription ?? "").trim(),
-  tags: Array.isArray(card?.tags) ? card.tags.map((tag) => String(tag ?? "").trim()).filter(Boolean) : [],
-  downloadUrl: String(card?.downloadUrl ?? "").trim(),
-  adult: card?.adult === true,
-  warnings: Array.isArray(card?.warnings) ? card.warnings.map((item) => String(item ?? "").trim()).filter(Boolean) : [],
-  license: String(card?.license ?? "").trim(),
-  sourceUrl: String(card?.sourceUrl ?? "").trim(),
-  cardFile: String(card?.cardFile ?? "").trim(),
-  imageFile: String(card?.imageFile ?? "").trim()
-});
+export const buildExploreIndexEntry = (card, overrides = {}) => {
+  const id = String(card?.id ?? "").trim();
+  const type = String(card?.type ?? "character").trim() === "worldbook" ? "worldbook" : "character";
+  const cardFile =
+    String(overrides?.cardFile ?? card?.cardFile ?? "").trim() ||
+    `${exploreLibraryCardsDir}/${normalizeExploreCardFileName(card, id)}`;
+  const imageFile =
+    String(overrides?.imageFile ?? card?.imageFile ?? "").trim() ||
+    `${exploreLibraryImagesDir}/${normalizeExploreImageFileName(card, id)}`;
+
+  return {
+    id,
+    type,
+    name: String(card?.name ?? "").trim(),
+    cardSummary: String(card?.cardSummary ?? "").trim(),
+    tags: Array.isArray(card?.tags) ? card.tags.map((tag) => String(tag ?? "").trim()).filter(Boolean) : [],
+    cardFile,
+    imageFile
+  };
+};

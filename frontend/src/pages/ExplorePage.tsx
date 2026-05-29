@@ -25,14 +25,13 @@ type ExplorePageProps = {
   tagLibrary: string[];
 };
 
-type SortMode = "default" | "name-asc" | "name-desc" | "author-asc";
+type SortMode = "default" | "name-asc" | "name-desc";
 type ImportStatusFilter = "all" | "pending" | "imported";
 
 const sortOptions: Array<{ id: SortMode; label: string }> = [
   { id: "default", label: "默认顺序" },
   { id: "name-asc", label: "名称 A-Z" },
-  { id: "name-desc", label: "名称 Z-A" },
-  { id: "author-asc", label: "作者 A-Z" }
+  { id: "name-desc", label: "名称 Z-A" }
 ];
 
 const buildPageItems = (page: number, pages: number) => {
@@ -181,9 +180,6 @@ export function ExplorePage({ onCharacterUpdate, onWorldbookUpdate, onRefresh, t
         break;
       case "name-desc":
         sorted.sort((left, right) => getItemTitle(right).localeCompare(getItemTitle(left), "zh-Hans-CN"));
-        break;
-      case "author-asc":
-        sorted.sort((left, right) => (left.author || "").localeCompare(right.author || "", "zh-Hans-CN"));
         break;
       default:
         break;
