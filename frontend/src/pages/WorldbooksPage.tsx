@@ -1,5 +1,5 @@
 import { ChangeEvent, useEffect, useMemo, useRef, useState } from "react";
-import { BookOpen, Check, Download, Import, Plus, Search, SlidersHorizontal, Trash2, X } from "lucide-react";
+import { BookOpen, Check, Download, FolderOpen, Import, Plus, Search, SlidersHorizontal, Trash2, X } from "lucide-react";
 import { useNavigate, useParams } from "react-router-dom";
 import { api, downloadJson } from "../lib/api";
 import type { Worldbook } from "../lib/types";
@@ -13,7 +13,7 @@ type WorldbooksPageProps = {
   onRefresh: () => Promise<void>;
 };
 
-const tabs = ["概览", "条目", "导入检查", "来源", "导出"];
+const tabs = ["概览", "条目", "导入检查", "导出"];
 const worldbookCovers = [worldCampus, worldArchive];
 
 export function WorldbooksPage({ worldbooks, onWorldbookUpdate, onRefresh }: WorldbooksPageProps) {
@@ -216,13 +216,22 @@ export function WorldbooksPage({ worldbooks, onWorldbookUpdate, onRefresh }: Wor
         .includes(inspectQuery.toLowerCase())
     ) ?? [];
 
+  const revealSourceDirectory = async (filePath: string) => {
+    try {
+      const result = await api.revealSourceFileInDesktop(filePath);
+      setNotice(result.mode === "reveal" ? "已定位到当前文件" : "已打开当前文件所在目录");
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : "打开本地目录失败");
+    }
+  };
+
   return (
     <div className="collection-page worldbooks-page-refined">
       <section className="library-main characters-library-main worldbooks-library-main">
         <div className="section-head characters-head worldbooks-head">
           <div>
             <h2>设定库</h2>
-            <p>世界书条目库。卡片页只展示封面和名称，条目、导入检查和来源都收进详情窗。</p>
+            <p>世界书条目库。它更偏向世界观构筑，允许没有预设人物，也可以承载大量预设人物；导入现在同时支持 JSON 和 PNG。</p>
           </div>
           <div className="button-row">
             {selectionMode ? (
@@ -240,7 +249,7 @@ export function WorldbooksPage({ worldbooks, onWorldbookUpdate, onRefresh }: Wor
                   ref={fileInputRef}
                   className="hidden-input"
                   type="file"
-                  accept=".json,application/json"
+                  accept=".json,.png,application/json,image/png"
                   onChange={importWorldbook}
                 />
                 <button className="ghost-button" onClick={() => fileInputRef.current?.click()}>
@@ -319,6 +328,19 @@ export function WorldbooksPage({ worldbooks, onWorldbookUpdate, onRefresh }: Wor
                   </button>
                 </div>
                 <div className="button-row character-action-cluster compact icon-actions">
+                  <span className="button-tooltip-anchor" data-tooltip="打开当前文件保存位置" data-tooltip-direction="bottom">
+                    <button
+                      className="icon-button"
+                      type="button"
+                      onClick={(event) => {
+                        event.currentTarget.blur();
+                        if (draft.source?.localPath) void revealSourceDirectory(draft.source.localPath);
+                      }}
+                      disabled={!draft.source?.localPath}
+                    >
+                      <FolderOpen size={17} />
+                    </button>
+                  </span>
                   <button className="icon-button" onClick={closeBook} title="关闭">
                     <X size={17} />
                   </button>
@@ -466,16 +488,6 @@ export function WorldbooksPage({ worldbooks, onWorldbookUpdate, onRefresh }: Wor
                       <div className="empty-inline">没有匹配到条目，可以换个关键词再试。</div>
                     )}
                   </div>
-                </div>
-              )}
-
-              {activeTab === "来源" && (
-                <div className="entry-stack worldbook-source-stack-refined">
-                  <article className="character-tab-panel">
-                    <strong>{draft.source?.name ?? "本地创建"}</strong>
-                    <p>{draft.source?.url ?? "这本世界书没有外部来源记录。"}</p>
-                    {draft.source?.license && <p>{draft.source.license}</p>}
-                  </article>
                 </div>
               )}
 

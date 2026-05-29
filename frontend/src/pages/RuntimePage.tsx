@@ -6,6 +6,8 @@ import type { Asset, Character, Conversation, ConversationMemoryItem, Preset, Pr
 import { Avatar, EmptyState } from "../components/Shell";
 import { RichText } from "../components/RichText";
 import { formatTime } from "../lib/format";
+import { TooltipLabel } from "../components/TooltipLabel";
+import { modelParameterHelp } from "../lib/modelParameterHelp";
 import { useAutoDismissMessage } from "../lib/useAutoDismissMessage";
 import { conversationRoute } from "../lib/runtime";
 
@@ -850,7 +852,7 @@ export function RuntimePage({
                   </article>
                   <article>
                     <label className="range-line">
-                      温度
+                      <TooltipLabel label="温度" tooltip={modelParameterHelp.temperature} />
                       <input
                         type="number"
                         min="0"
@@ -862,7 +864,7 @@ export function RuntimePage({
                       />
                     </label>
                     <label className="range-line">
-                      Top P
+                      <TooltipLabel label="Top P" tooltip={modelParameterHelp.topP} />
                       <input
                         type="number"
                         min="0"
@@ -874,7 +876,7 @@ export function RuntimePage({
                       />
                     </label>
                     <label className="range-line">
-                      最大回复长度
+                      <TooltipLabel label="最大回复长度" tooltip={modelParameterHelp.maxTokens} />
                       <input
                         type="number"
                         min="128"

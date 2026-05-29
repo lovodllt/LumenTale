@@ -48,7 +48,7 @@ export const inferMimeTypeFromPath = (entryPath) => {
   );
 };
 
-const bufferFromStream = async (stream) => {
+export const bufferFromStream = async (stream) => {
   const chunks = [];
   for await (const chunk of stream) {
     chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));

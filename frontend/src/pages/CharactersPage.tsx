@@ -2,6 +2,7 @@ import { ChangeEvent, useEffect, useMemo, useRef, useState } from "react";
 import {
   Check,
   Download,
+  FolderOpen,
   Image,
   Import,
   Languages,
@@ -18,6 +19,8 @@ import {
 } from "lucide-react";
 import { useNavigate, useParams } from "react-router-dom";
 import { api, downloadJson } from "../lib/api";
+import { TooltipLabel } from "../components/TooltipLabel";
+import { modelParameterHelp } from "../lib/modelParameterHelp";
 import type { Asset, Character, Conversation, ConversationConfigTemplate, Preset, Provider } from "../lib/types";
 import { useAutoDismissMessage } from "../lib/useAutoDismissMessage";
 import { AssetPickerModal } from "../components/AssetPickerModal";
@@ -311,8 +314,7 @@ export function CharactersPage({
   const importCharacter = async (event: ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
     if (!file) return;
-    const translate = window.confirm("导入后是否立即使用当前预设翻译名称与简介？");
-    const created = await api.importCharacter(file, { translate });
+    const created = await api.importCharacter(file);
     await onRefresh();
     navigate(`/characters/${created.id}`);
     setDraft(normalizeCharacterDraft(created));
@@ -384,6 +386,15 @@ export function CharactersPage({
     await api.exportConversation(conversation.id, `${conversation.title || draft?.name || "conversation"}.conversation.json`);
   };
 
+  const revealSourceDirectory = async (filePath: string) => {
+    try {
+      const result = await api.revealSourceFileInDesktop(filePath);
+      setNotice(result.mode === "reveal" ? "已定位到当前文件" : "已打开当前文件所在目录");
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : "打开本地目录失败");
+    }
+  };
+
   const renameConversationRecord = async (conversation: Conversation) => {
     const nextTitle = window.prompt("输入新的存档名称", conversation.title);
     if (!nextTitle || nextTitle.trim() === conversation.title) return;
@@ -434,7 +445,6 @@ export function CharactersPage({
         <div className="section-head characters-head">
           <div>
             <h2>角色卡</h2>
-            <p>本地角色库。卡片只保留封面和名称，具体编辑、默认配置和私有存档都收进详情窗。</p>
           </div>
           <div className="button-row">
             {selectionMode ? (
@@ -556,6 +566,19 @@ export function CharactersPage({
                       {translating ? <LoaderCircle size={17} className="message-loading-icon" /> : <Languages size={17} />}
                     </button>
                   </span>
+                  <span className="button-tooltip-anchor" data-tooltip="打开当前文件保存位置" data-tooltip-direction="bottom">
+                    <button
+                      className="icon-button"
+                      type="button"
+                      onClick={(event) => {
+                        event.currentTarget.blur();
+                        if (draft.source?.localPath) void revealSourceDirectory(draft.source.localPath);
+                      }}
+                      disabled={!draft.source?.localPath}
+                    >
+                      <FolderOpen size={17} />
+                    </button>
+                  </span>
                   <button className="icon-button" onClick={closeCharacter} title="关闭">
                     <X size={17} />
                   </button>
@@ -664,17 +687,6 @@ export function CharactersPage({
                         <strong>{updatedAtLabel}</strong>
                       </article>
                     </section>
-                    {draft.source && (draft.source.name || draft.source.url) ? (
-                      <section className="character-side-card character-source-side-card">
-                        <div className="character-panel-head compact">
-                          <strong>来源</strong>
-                        </div>
-                        <div className="character-source-copy muted">
-                          <strong>{draft.source.name || "外部导入"}</strong>
-                          {draft.source.url && <p>{draft.source.url}</p>}
-                        </div>
-                      </section>
-                    ) : null}
                   </div>
                   <div className="form-grid one character-main-column refined-main-column">
                     <section className="character-tab-panel character-identity-panel">
@@ -808,35 +820,35 @@ export function CharactersPage({
                       <input type="text" value={config.model ?? ""} onChange={(event) => updateDefaultConfig({ model: event.target.value })} placeholder="例如 gpt-5.4-mini" />
                     </label>
                     <label className="range-line">
-                      <div className="range-head"><span>温度</span><strong>{Number(config.temperature ?? 0.7).toFixed(2)}</strong></div>
+                      <div className="range-head"><TooltipLabel label="温度" tooltip={modelParameterHelp.temperature} /><strong>{Number(config.temperature ?? 0.7).toFixed(2)}</strong></div>
                       <div className="range-control">
                         <input type="range" min="0" max="1" step="0.01" value={config.temperature ?? 0.7} onChange={(event) => updateDefaultConfig({ temperature: Number(event.target.value) })} />
                         <input type="number" min="0" max="1" step="0.01" value={config.temperature ?? 0.7} onChange={(event) => updateDefaultConfig({ temperature: Number(event.target.value) })} />
                       </div>
                     </label>
                     <label className="range-line">
-                      <div className="range-head"><span>Top P</span><strong>{Number(config.topP ?? 0.9).toFixed(2)}</strong></div>
+                      <div className="range-head"><TooltipLabel label="Top P" tooltip={modelParameterHelp.topP} /><strong>{Number(config.topP ?? 0.9).toFixed(2)}</strong></div>
                       <div className="range-control">
                         <input type="range" min="0" max="1" step="0.01" value={config.topP ?? 0.9} onChange={(event) => updateDefaultConfig({ topP: Number(event.target.value) })} />
                         <input type="number" min="0" max="1" step="0.01" value={config.topP ?? 0.9} onChange={(event) => updateDefaultConfig({ topP: Number(event.target.value) })} />
                       </div>
                     </label>
                     <label className="range-line">
-                      <div className="range-head"><span>最大回复长度</span><strong>{config.maxTokens ?? 1024}</strong></div>
+                      <div className="range-head"><TooltipLabel label="最大回复长度" tooltip={modelParameterHelp.maxTokens} /><strong>{config.maxTokens ?? 1024}</strong></div>
                       <div className="range-control">
                         <input type="range" min="128" max="8192" step="64" value={config.maxTokens ?? 1024} onChange={(event) => updateDefaultConfig({ maxTokens: Number(event.target.value) })} />
                         <input type="number" min="128" max="8192" step="64" value={config.maxTokens ?? 1024} onChange={(event) => updateDefaultConfig({ maxTokens: Number(event.target.value) })} />
                       </div>
                     </label>
                     <label className="range-line">
-                      <div className="range-head"><span>Frequency Penalty</span><strong>{Number(config.frequencyPenalty ?? 0).toFixed(2)}</strong></div>
+                      <div className="range-head"><TooltipLabel label="频率惩罚" tooltip={modelParameterHelp.frequencyPenalty} /><strong>{Number(config.frequencyPenalty ?? 0).toFixed(2)}</strong></div>
                       <div className="range-control">
                         <input type="range" min="-2" max="2" step="0.01" value={config.frequencyPenalty ?? 0} onChange={(event) => updateDefaultConfig({ frequencyPenalty: Number(event.target.value) })} />
                         <input type="number" min="-2" max="2" step="0.01" value={config.frequencyPenalty ?? 0} onChange={(event) => updateDefaultConfig({ frequencyPenalty: Number(event.target.value) })} />
                       </div>
                     </label>
                     <label className="range-line">
-                      <div className="range-head"><span>Presence Penalty</span><strong>{Number(config.presencePenalty ?? 0).toFixed(2)}</strong></div>
+                      <div className="range-head"><TooltipLabel label="存在惩罚" tooltip={modelParameterHelp.presencePenalty} /><strong>{Number(config.presencePenalty ?? 0).toFixed(2)}</strong></div>
                       <div className="range-control">
                         <input type="range" min="-2" max="2" step="0.01" value={config.presencePenalty ?? 0} onChange={(event) => updateDefaultConfig({ presencePenalty: Number(event.target.value) })} />
                         <input type="number" min="-2" max="2" step="0.01" value={config.presencePenalty ?? 0} onChange={(event) => updateDefaultConfig({ presencePenalty: Number(event.target.value) })} />

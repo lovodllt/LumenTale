@@ -24,6 +24,8 @@ export type SourceInfo = {
   name: string;
   url: string;
   license?: string;
+  localPath?: string;
+  localPathRelative?: string;
 };
 
 export type WorldbookEntry = {
@@ -75,7 +77,7 @@ export type RuntimePresentationConfig = {
   runtimeChatRender?: {
     enabled?: boolean;
     protocol?: "render-block-v1";
-    placement?: "inline-message";
+    placement?: "scene-layer" | "inline-message";
     shellEntryHtml?: string;
   };
   runtimeTheme?: {
@@ -127,6 +129,7 @@ export type Conversation = {
   title: string;
   characterId?: string;
   worldPackId?: string;
+  imageGenerationEnabled?: boolean;
   customAvatarUrl?: string;
   userAvatarUrl?: string;
   showUserAvatar?: boolean;
@@ -161,6 +164,7 @@ export type Conversation = {
 };
 
 export type ConversationConfigTemplate = {
+  imageGenerationEnabled?: boolean;
   customAvatarUrl?: string;
   userAvatarUrl?: string;
   showUserAvatar?: boolean;
@@ -209,6 +213,12 @@ export type Provider = {
   apiKey: string;
   group?: string;
   enabled: boolean;
+  importedModels?: ProviderModel[];
+  status?: {
+    state: "ok" | "error" | "disabled" | "unknown";
+    message: string;
+    checkedAt?: string;
+  };
 };
 
 export type ProviderModel = {
@@ -285,12 +295,41 @@ export type SystemStatus = {
   activeProvider: { id: string; name: string; baseUrl: string; enabled: boolean } | null;
 };
 
+export type BackupSelection = {
+  charactersAndWorlds: boolean;
+  conversations: boolean;
+  providersAndPresets: boolean;
+  assets: boolean;
+  importSources: boolean;
+  secrets: boolean;
+};
+
+export type BackupExportResult = {
+  ok: boolean;
+  fileName: string;
+  filePath: string;
+  selection: BackupSelection;
+};
+
+export type BackupImportResult = {
+  ok: boolean;
+  backupPath: string;
+  counts: Record<string, number>;
+  rehydration: {
+    charactersUpdated: number;
+    worldbooksUpdated: number;
+    charactersSkipped: number;
+    worldbooksSkipped: number;
+  } | null;
+};
+
 export type ExploreItem = {
   id: string;
   source: string;
   sourceLabel?: string;
   type: "character" | "worldbook";
   name: string;
+  originalName?: string;
   cardName?: string;
   author: string;
   description: string;
@@ -303,6 +342,8 @@ export type ExploreItem = {
   warnings: string[];
   license: string;
   sourceUrl: string;
+  openSourceUrl?: string;
+  downloadUrl?: string;
   imported: boolean;
 };
 
@@ -330,5 +371,5 @@ export type ExploreDetailResponse = {
 };
 
 export type ExploreImportResponse =
-  | { type: "character"; item: Character; alreadyImported: boolean; downloadUrl?: string }
-  | { type: "worldbook"; item: Worldbook; alreadyImported: boolean };
+  | { type: "character"; item: Character; alreadyImported: boolean; sourceSaved?: boolean; downloadUrl?: string }
+  | { type: "worldbook"; item: Worldbook; alreadyImported: boolean; sourceSaved?: boolean; worldPackCreated?: boolean };

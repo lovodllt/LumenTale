@@ -56,7 +56,8 @@ export const normalizeExploreSourceUrl = (value = "") =>
 export const buildExploreCardName = (value = "") => {
   const normalized = cleanString(value);
   if (!normalized) return "未命名条目";
-  return normalized.split(/\s+-\s+| — | – /)[0].trim() || normalized;
+  const baseName = normalized.split(/\s+-\s+| — | – /)[0].trim() || normalized;
+  return baseName;
 };
 
 export const condenseRenderableDescription = (value = "", limit = 220) =>

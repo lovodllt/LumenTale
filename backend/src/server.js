@@ -1,8 +1,11 @@
 import "dotenv/config";
 import fs from "node:fs/promises";
+import { existsSync } from "node:fs";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { randomUUID } from "node:crypto";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import sharp from "sharp";
 import cors from "cors";
 import express from "express";
@@ -14,7 +17,6 @@ import {
   normalizeConversationContextSettings,
   normalizeRuntimePresentationConfig,
   normalizeWorldbook,
-  normalizeTags,
   parsePngCharacterCard,
   suggestCharacterTags
 } from "./importers.js";
@@ -24,7 +26,9 @@ import {
   collectImportedSourceUrls,
   normalizeExploreBaseUrl
 } from "./explore-catalog.js";
+import { getCanonicalTagList, normalizeTagLibrary, normalizeTags } from "./tag-library.js";
 import {
+  builtinExploreSources,
   fetchExploreImportPayload,
   fetchExploreImageAsset,
   fetchExploreItemDetail,
@@ -32,26 +36,41 @@ import {
   searchExploreItems
 } from "./explore.js";
 import {
+  buildExploreRepositoryRelativePath,
   exploreLibraryImagesPath,
   exploreLibraryIndexPath,
   exploreLibraryCardsPath,
-  getExploreCardDiskPath,
-  getExploreImageDiskPath,
+  exploreLibraryVersion,
   readAllExploreCards,
   readExploreCardRecord,
+  readExploreCardRecordByFile,
   readExploreLibraryIndex,
-  rebuildExploreLibraryIndex
+  rebuildExploreLibraryIndex,
+  resolveExploreCardDiskPath,
+  resolveExploreImageDiskPath
 } from "./explore-library.js";
 import { normalizeImportedCharacterSource } from "./charavault-test-utils.js";
-import { buildWorldPackExportArchive, normalizeImportedWorldPackPayload, parseWorldPackArchive } from "./worldpack-package.js";
+import yazl from "yazl";
+import yauzl from "yauzl-promise";
+import {
+  bufferFromStream,
+  buildWorldPackExportArchive,
+  inferMimeTypeFromPath,
+  normalizeImportedWorldPackPayload,
+  parseWorldPackArchive
+} from "./worldpack-package.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const __filename = fileURLToPath(import.meta.url);
 const rootDir = path.resolve(__dirname, "..");
+const projectRoot = path.resolve(rootDir, "..");
 const configuredDataDir = String(process.env.LUMENTALE_DATA_DIR ?? "").trim();
 const dataDir = configuredDataDir ? path.resolve(rootDir, configuredDataDir) : resolveDefaultUserDataDir("LumenTale");
 const legacyDataDir = path.resolve(rootDir, "data");
 const exploreBaseUrl = normalizeExploreBaseUrl(process.env.LUMENTALE_EXPLORE_BASE_URL ?? "");
 const port = Number(process.env.PORT ?? 8787);
+const shouldServeFrontend = String(process.env.LUMENTALE_SERVE_FRONTEND ?? "").trim() === "1";
+const frontendDistDir = path.join(projectRoot, "frontend", "dist");
 
 const app = express();
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 8 * 1024 * 1024 } });
@@ -62,17 +81,57 @@ app.use(express.json({ limit: "4mb" }));
 app.use("/uploads", express.static(path.join(dataDir, "uploads")));
 app.use("/runtime-frontends", express.static(path.join(dataDir, "runtime-frontends")));
 app.use("/fixtures", express.static(path.join(rootDir, "fixtures")));
+if (shouldServeFrontend) {
+  app.use(express.static(frontendDistDir));
+}
 
 const publicProvider = (provider) => ({
   ...normalizeProvider(provider),
-  apiKey: provider.apiKey ? "••••••••••••••••" : ""
+  importedModels: Array.isArray(provider?.importedModels)
+    ? provider.importedModels
+        .map((model) => ({
+          id: String(model?.id ?? "").trim(),
+          label: String(model?.label ?? "").trim(),
+          ownedBy: String(model?.ownedBy ?? "").trim()
+        }))
+        .filter((model) => model.id)
+    : [],
+  status: provider?.enabled === false
+    ? {
+        state: "disabled",
+        message: "渠道未启用",
+        checkedAt: String(provider?.status?.checkedAt ?? "").trim()
+      }
+    : {
+        state:
+          String(provider?.status?.state ?? "").trim() === "ok" ||
+          String(provider?.status?.state ?? "").trim() === "error" ||
+          String(provider?.status?.state ?? "").trim() === "unknown"
+            ? String(provider.status.state).trim()
+            : "unknown",
+        message: String(provider?.status?.message ?? "").trim(),
+        checkedAt: String(provider?.status?.checkedAt ?? "").trim()
+      },
+  apiKey: String(provider?.apiKey ?? "")
 });
 
 const uploadDir = path.join(dataDir, "uploads");
 const runtimeFrontendDir = path.join(dataDir, "runtime-frontends");
+const importSourceRootDir = path.join(dataDir, "import-sources");
+const importCharacterSourceDir = path.join(importSourceRootDir, "characters");
+const importWorldbookSourceDir = path.join(importSourceRootDir, "worldbooks");
+const backupDir = path.join(dataDir, "backups");
 const exploreCacheDir = path.join(rootDir, "fixtures", "explore-cache");
 const exploreFullDir = exploreLibraryImagesPath;
 const exploreIndexPath = exploreLibraryIndexPath;
+const sourceRootDir = path.join(projectRoot, "source");
+const execFileAsync = promisify(execFile);
+const sourceRepositoryOwner = String(process.env.LUMENTALE_SOURCE_REPO_OWNER ?? "lovodllt").trim() || "lovodllt";
+const sourceRepositoryName = String(process.env.LUMENTALE_SOURCE_REPO_NAME ?? "LumenTale").trim() || "LumenTale";
+const sourceRepositoryBranch = String(process.env.LUMENTALE_SOURCE_REPO_BRANCH ?? "main").trim() || "main";
+const cardRepositoryOwner = String(process.env.LUMENTALE_CARD_REPO_OWNER ?? "lovodllt").trim() || "lovodllt";
+const cardRepositoryName = String(process.env.LUMENTALE_CARD_REPO_NAME ?? "LumenTale_card").trim() || "LumenTale_card";
+const cardRepositoryBranch = String(process.env.LUMENTALE_CARD_REPO_BRANCH ?? "main").trim() || "main";
 
 const getActivePreset = (data) => data.presets.find((preset) => preset.active) ?? data.presets[0];
 const exploreImageCache = new Map();
@@ -91,10 +150,16 @@ const localExploreSourceTypes = {
   "github-lumentale-card": "character"
 };
 const remoteExploreSourceIds = new Set(["github-lumentale-card"]);
-const sanitizeCharacterTags = (tags = []) => normalizeTags(tags);
+const builtinExploreSourceIds = new Set(builtinExploreSources.map((source) => source.id));
+const formalLocalExploreSourceId = "library";
+const legacyFormalLocalExploreSourceIds = new Set(["tmp"]);
+const importSourceRootPrefix = "import-sources/";
 const mergeTagLibrary = (data, tags = []) => {
-  const merged = [...new Set([...(Array.isArray(data.tagLibrary) ? data.tagLibrary : []), ...normalizeTags(tags)])]
-    .sort((a, b) => a.localeCompare(b, "zh-Hans-CN"));
+  const merged = normalizeTagLibrary([
+    ...getCanonicalTagList(),
+    ...(Array.isArray(data.tagLibrary) ? data.tagLibrary : []),
+    ...normalizeTags(tags)
+  ]).sort((a, b) => a.localeCompare(b, "zh-Hans-CN"));
   const previous = Array.isArray(data.tagLibrary) ? data.tagLibrary : [];
   const changed =
     merged.length !== previous.length ||
@@ -104,6 +169,7 @@ const mergeTagLibrary = (data, tags = []) => {
   }
   return changed;
 };
+const sanitizeCharacterTags = (tags = []) => normalizeTags(tags).slice(0, 6);
 const clamp = (value, min, max, fallback) => {
   const numeric = Number(value);
   if (Number.isNaN(numeric)) return fallback;
@@ -146,6 +212,44 @@ const resolvePresetProvider = (data, preset) =>
   data.providers.find((provider) => provider.id === preset?.providerId) ??
   data.providers.find((provider) => provider.name === preset?.providerName);
 
+const normalizeProviderStatus = (provider = {}) => {
+  if (provider?.enabled === false) {
+    return {
+      state: "disabled",
+      message: "渠道未启用",
+      checkedAt: String(provider?.status?.checkedAt ?? "").trim()
+    };
+  }
+  const state = String(provider?.status?.state ?? "").trim();
+  return {
+    state: state === "ok" || state === "error" || state === "unknown" ? state : "unknown",
+    message: String(provider?.status?.message ?? "").trim(),
+    checkedAt: String(provider?.status?.checkedAt ?? "").trim()
+  };
+};
+
+const applyProviderRuntimeStatus = (provider = {}, status = {}) => ({
+  ...provider,
+  status: {
+    state: status.state === "ok" || status.state === "error" || status.state === "disabled" ? status.state : "unknown",
+    message: String(status.message ?? "").trim(),
+    checkedAt: String(status.checkedAt ?? now()).trim()
+  }
+});
+
+const updateProviderStatusInData = (data, providerId = "", nextStatus = {}) => {
+  const normalizedProviderId = String(providerId ?? "").trim();
+  if (!normalizedProviderId) return false;
+  const provider = data.providers.find((item) => item.id === normalizedProviderId);
+  if (!provider) return false;
+  provider.status = {
+    state: nextStatus.state === "ok" || nextStatus.state === "error" || nextStatus.state === "disabled" ? nextStatus.state : "unknown",
+    message: String(nextStatus.message ?? "").trim(),
+    checkedAt: String(nextStatus.checkedAt ?? now()).trim()
+  };
+  return true;
+};
+
 const normalizePresetLinks = (data, presets = data.presets) =>
   presets.map((preset) => {
     const provider =
@@ -167,10 +271,7 @@ const normalizePresetSet = (data, incomingPresets = data.presets) => {
       preset.name &&
       data.providers.some((provider) => provider.id === preset.providerId || provider.name === preset.providerName)
     );
-  if (linked.length === 0) {
-    throw new Error("至少需要保留一个模型预设。");
-  }
-  if (!linked.some((preset) => preset.active)) {
+  if (linked.length > 0 && !linked.some((preset) => preset.active)) {
     linked[0].active = true;
   }
   return linked.map((preset, index) => ({
@@ -190,6 +291,11 @@ const resolveConversationPreset = (data, conversation) => {
     getActivePreset(data);
 
   if (!basePreset) return null;
+  const provider = resolvePresetProvider(data, basePreset);
+  const fallbackModel =
+    String(conversation?.model ?? "").trim() ||
+    String(basePreset.model ?? "").trim() ||
+    String(provider?.importedModels?.[0]?.id ?? "").trim();
 
   return {
     ...basePreset,
@@ -199,7 +305,7 @@ const resolveConversationPreset = (data, conversation) => {
     maxTokens: clamp(conversation?.maxTokens, 64, 8192, basePreset.maxTokens ?? 1024),
     frequencyPenalty: clamp(conversation?.frequencyPenalty, -2, 2, basePreset.frequencyPenalty ?? 0),
     presencePenalty: clamp(conversation?.presencePenalty, -2, 2, basePreset.presencePenalty ?? 0),
-    model: String(conversation?.model ?? basePreset.model ?? "").trim()
+    model: fallbackModel
   };
 };
 
@@ -214,6 +320,7 @@ const memoryTypeOptions = new Set([
 ]);
 const summaryStyleOptions = new Set(["balanced"]);
 const memoryModeOptions = new Set(["auto"]);
+const cjkPattern = /[\u3400-\u9fff]/;
 const defaultContextSettings = {
   enableSummary: true,
   enableMemory: true,
@@ -428,6 +535,7 @@ const normalizeConversationRuntimeState = (value = {}) => ({
 
 const normalizeConversationState = (conversation = {}) => ({
   ...conversation,
+  imageGenerationEnabled: conversation.imageGenerationEnabled === true,
   promptPrefix: String(conversation.promptPrefix ?? "").trim(),
   promptNotes: String(conversation.promptNotes ?? "").trim(),
   promptSuffix: String(conversation.promptSuffix ?? "").trim(),
@@ -530,6 +638,42 @@ const getLatestExploreCardMtimeMs = async () => {
   }
 };
 
+const hasBrokenExploreIndexReferences = async () => {
+  if (!Array.isArray(exploreLocalIndex.cards) || exploreLocalIndex.cards.length === 0) {
+    return false;
+  }
+
+  for (const entry of exploreLocalIndex.cards.slice(0, 8)) {
+    const relativeCardFile = String(entry?.cardFile ?? "").trim();
+    if (!relativeCardFile) {
+      return true;
+    }
+    const resolvedCardFile = path.resolve(exploreCacheDir, relativeCardFile);
+    try {
+      await fs.access(resolvedCardFile);
+    } catch {
+      return true;
+    }
+  }
+
+  return false;
+};
+
+const hasIncompleteExploreIndexEntries = () => {
+  if (!Array.isArray(exploreLocalIndex.cards) || exploreLocalIndex.cards.length === 0) {
+    return false;
+  }
+
+  return exploreLocalIndex.cards.slice(0, 8).some((entry) => {
+    const id = String(entry?.id ?? "").trim();
+    const name = String(entry?.name ?? "").trim();
+    const description = String(entry?.description ?? "").trim();
+    const cardSummary = String(entry?.cardSummary ?? "").trim();
+    const imageFile = String(entry?.imageFile ?? "").trim();
+    return !id || !name || !description || !cardSummary || !imageFile;
+  });
+};
+
 const ensureExploreIndexFresh = async () => {
   await seedExploreIndex();
   try {
@@ -537,9 +681,21 @@ const ensureExploreIndexFresh = async () => {
       fs.stat(exploreIndexPath),
       getLatestExploreCardMtimeMs()
     ]);
-    if (latestCardMtimeMs > indexStats.mtimeMs) {
+    const hasBrokenReferences = await hasBrokenExploreIndexReferences();
+    const hasIncompleteEntries = hasIncompleteExploreIndexEntries();
+    const needsRebuild =
+      latestCardMtimeMs > 0 &&
+      (
+        latestCardMtimeMs > indexStats.mtimeMs ||
+        Number(exploreLocalIndex?.version ?? 0) !== exploreLibraryVersion ||
+        !Array.isArray(exploreLocalIndex.cards) ||
+        exploreLocalIndex.cards.length === 0 ||
+        hasBrokenReferences ||
+        hasIncompleteEntries
+      );
+    if (needsRebuild) {
       const cards = await readAllExploreCards();
-      await rebuildExploreLibraryIndex(cards);
+      await rebuildExploreLibraryIndex(cards, exploreLocalIndex.cards ?? []);
     }
     const refreshedStats = await fs.stat(exploreIndexPath);
     if (refreshedStats.mtimeMs !== exploreIndexMtimeMs) {
@@ -552,17 +708,61 @@ const ensureExploreIndexFresh = async () => {
 };
 
 const getManifestImageUrl = (source, id, variant = "full") =>
-  `/api/explore/image/library/${encodeURIComponent(source)}/${encodeURIComponent(id)}?variant=${encodeURIComponent(variant)}`;
+  `/api/explore/image/library/${encodeURIComponent(String(source ?? "").trim() || "library")}/${encodeURIComponent(id)}?variant=${encodeURIComponent(variant)}`;
 
-const getLocalExploreDiskImagePath = (source, id) => getExploreImageDiskPath(source, id);
+const getLocalExploreDiskImagePath = async (source, id, indexEntry = null) =>
+  resolveExploreImageDiskPath(source, id, indexEntry);
+
+const loadIndexedExploreCardRecord = async (indexEntry, source, id) => {
+  if (indexEntry?.cardFile) {
+    try {
+      return await readExploreCardRecordByFile(indexEntry.cardFile);
+    } catch {}
+  }
+
+  try {
+    return await readExploreCardRecord(source, id, indexEntry);
+  } catch {}
+
+  try {
+    const resolvedPath = await resolveExploreCardDiskPath(source, id, indexEntry);
+    if (resolvedPath) {
+      const raw = await fs.readFile(resolvedPath, "utf8");
+      return JSON.parse(raw);
+    }
+  } catch {}
+
+  const cards = await readAllExploreCards();
+  return cards.find((card) => card.id === id || (card.source === source && card.id === id)) ?? null;
+};
+
+const resolveLocalExploreImagePath = async (source, id) => {
+  await ensureExploreIndexFresh();
+  const indexEntry = (exploreLocalIndex.cards ?? []).find((card) => card.id === id);
+  const cardRecord = await loadIndexedExploreCardRecord(indexEntry, source, id).catch(() => null);
+
+  for (const relativeImageFile of [indexEntry?.imageFile, cardRecord?.imageFile].map((value) => String(value ?? "").trim()).filter(Boolean)) {
+    const resolvedImagePath = path.resolve(exploreCacheDir, relativeImageFile);
+    if (path.relative(exploreCacheDir, resolvedImagePath).startsWith("..")) continue;
+    try {
+      await fs.access(resolvedImagePath);
+      return resolvedImagePath;
+    } catch {}
+  }
+
+  const fallbackPath = await getLocalExploreDiskImagePath(source, id, indexEntry);
+  if (fallbackPath) {
+    try {
+      await fs.access(fallbackPath);
+      return fallbackPath;
+    } catch {}
+  }
+
+  return "";
+};
 
 const localExploreHasImage = async (source, id) => {
-  try {
-    await fs.access(getLocalExploreDiskImagePath(source, id));
-    return true;
-  } catch {
-    return false;
-  }
+  return Boolean(await resolveLocalExploreImagePath(source, id));
 };
 
 const getLocalExploreEntries = async () => {
@@ -572,30 +772,78 @@ const getLocalExploreEntries = async () => {
 
 const getLocalExploreEntry = async (source, id) => {
   await ensureExploreIndexFresh();
-  const indexEntry = (exploreLocalIndex.cards ?? []).find((card) => card.source === source && card.id === id);
-  if (!indexEntry) return null;
-  const card = await readExploreCardRecord(source, id);
+  const indexEntry = (exploreLocalIndex.cards ?? []).find((card) => card.id === id);
+  const card = await loadIndexedExploreCardRecord(indexEntry, source, id);
+  if (!indexEntry && !card) return null;
+  const hasImage = Boolean(String(indexEntry?.imageFile ?? card?.imageFile ?? "").trim()) || await localExploreHasImage(source, id);
+  if (!hasImage) return null;
   const displayFields = buildCardDisplayFields({
-    name: card.name || indexEntry.name,
-    cardName: card.cardName || indexEntry.cardName,
-    description: card.description || indexEntry.description,
-    originalDescription: card.originalDescription || indexEntry.originalDescription,
-    type: card.type || indexEntry.type,
+    name: card?.name || indexEntry?.name,
+    cardName: card?.name || indexEntry?.cardName || indexEntry?.name,
+    description: card?.description || indexEntry?.description,
+    originalDescription: card?.originalDescription || indexEntry?.originalDescription,
+    type: card?.type || indexEntry?.type,
     summaryLimit: 92
   });
   return {
-    ...indexEntry,
-    ...card,
+    ...(card ?? {}),
+    source: "library",
+    sourceLabel: "library",
+    originalName: String(card?.originalName ?? "").trim(),
+    cardName: displayFields.cardName,
+    firstMessage: String(card?.firstMessage ?? "").trim(),
+    personality: String(card?.personality ?? "").trim(),
+    scenario: String(card?.scenario ?? "").trim(),
+    adult: card?.adult === true,
+    warnings: Array.isArray(card?.warnings) ? card.warnings : [],
+    license: String(card?.license ?? "").trim(),
+    sourceUrl: String(card?.sourceUrl ?? "").trim(),
+    downloadUrl: String(card?.downloadUrl ?? "").trim(),
     imageUrl: getManifestImageUrl(source, id, "full"),
     thumbnailUrl: getManifestImageUrl(source, id, "full"),
     name: displayFields.name,
+    cardSummary: String(card?.cardSummary ?? "").trim() || displayFields.cardSummary
+  };
+};
+
+const buildLocalExploreListItem = (snapshot, indexEntry) => {
+  const repositorySource = mapExploreEntryToRepositoryUrls(indexEntry);
+  const displayFields = buildCardDisplayFields({
+    name: indexEntry?.name,
+    cardName: indexEntry?.cardName || indexEntry?.name,
+    description: indexEntry?.description,
+    originalDescription: indexEntry?.originalDescription,
+    type: indexEntry?.type,
+    summaryLimit: 92
+  });
+
+  return {
+    id: String(indexEntry?.id ?? "").trim(),
+    source: "library",
+    sourceLabel: "library",
+    type: String(indexEntry?.type ?? "character").trim() === "worldbook" ? "worldbook" : "character",
+    name: displayFields.name,
+    originalName: String(indexEntry?.originalName ?? "").trim(),
     cardName: displayFields.cardName,
-    cardSummary: displayFields.cardSummary
+    author: String(indexEntry?.author ?? "").trim(),
+    description: String(indexEntry?.description ?? "").trim(),
+    cardSummary: String(indexEntry?.cardSummary ?? "").trim() || displayFields.cardSummary,
+    originalDescription: String(indexEntry?.originalDescription ?? "").trim(),
+    tags: Array.isArray(indexEntry?.tags) ? indexEntry.tags : [],
+    thumbnailUrl: getManifestImageUrl("library", indexEntry.id, "full"),
+    imageUrl: getManifestImageUrl("library", indexEntry.id, "full"),
+    adult: indexEntry?.adult === true,
+    warnings: Array.isArray(indexEntry?.warnings) ? indexEntry.warnings : [],
+    license: String(indexEntry?.license ?? "").trim(),
+    sourceUrl: String(indexEntry?.sourceUrl ?? "").trim(),
+    openSourceUrl: repositorySource?.blobUrl || String(indexEntry?.sourceUrl ?? "").trim(),
+    downloadUrl: String(indexEntry?.downloadUrl ?? "").trim(),
+    imported: isLocalExploreEntryImported(snapshot, indexEntry)
   };
 };
 
 const buildLocalExploreItem = (snapshot, entry) => {
-  const importedSourceUrls = collectImportedSourceUrls(snapshot);
+  const repositorySource = mapExploreEntryToRepositoryUrls(entry);
   const displayFields = buildCardDisplayFields({
     name: entry.name,
     cardName: entry.cardName,
@@ -606,24 +854,25 @@ const buildLocalExploreItem = (snapshot, entry) => {
   });
   return {
     id: entry.id,
-    uid: entry.uid,
     source: entry.source,
     sourceLabel: entry.sourceLabel,
     type: entry.type,
     name: displayFields.name,
+    originalName: entry.originalName,
     cardName: displayFields.cardName,
     author: entry.author,
     description: entry.description,
-    cardSummary: entry.cardSummary || displayFields.cardSummary,
+    cardSummary: String(entry.cardSummary ?? "").trim() || displayFields.cardSummary,
     originalDescription: entry.originalDescription,
     tags: entry.tags,
-    thumbnailUrl: entry.thumbnailUrl,
-    imageUrl: entry.imageUrl,
+    thumbnailUrl: getManifestImageUrl(entry.source, entry.id, "full"),
+    imageUrl: getManifestImageUrl(entry.source, entry.id, "full"),
     adult: entry.adult,
     warnings: entry.warnings,
     license: entry.license,
     sourceUrl: entry.sourceUrl,
-    imported: importedSourceUrls.has(String(entry.sourceUrl ?? "").trim())
+    openSourceUrl: repositorySource?.blobUrl || entry.sourceUrl,
+    imported: isLocalExploreEntryImported(snapshot, entry)
   };
 };
 
@@ -660,7 +909,7 @@ const mergeExploreItems = (items = []) => {
 const loadRemoteExploreSearch = async (snapshot, options = {}) => {
   const remoteSource = String(options.source ?? "");
   const importedUrls = collectImportedSourceUrls(snapshot);
-  const result = await searchExploreItems({
+  return searchExploreItems({
     baseUrl: exploreBaseUrl,
     source: remoteSource,
     query: String(options.query ?? ""),
@@ -671,22 +920,29 @@ const loadRemoteExploreSearch = async (snapshot, options = {}) => {
     includeAdult: true,
     importedUrls
   });
-  return {
-    ...result,
-    items: result.items.map((item) => buildLocalExploreItem(snapshot, item))
-  };
 };
 
-const searchLocalExploreEntries = async (snapshot, { query = "", source = "all", page = 1, perPage = 24, selectedTags = [], excludedTags = [] }) => {
-  const entries = await getLocalExploreEntries();
+const searchLocalExploreEntries = async (snapshot, { query = "", source = "all", status = "all", page = 1, perPage = 24, selectedTags = [], excludedTags = [] }) => {
+  const indexEntries = await getLocalExploreEntries();
   const normalizedQuery = String(query ?? "").trim().toLowerCase();
   const requiredTags = normalizeTags(selectedTags).map((tag) => tag.toLowerCase());
   const blockedTags = normalizeTags(excludedTags).map((tag) => tag.toLowerCase());
   const filtered = [];
 
-  for (const entry of entries) {
-    if (source !== "all" && entry.source !== source) continue;
-    const haystackTags = entry.tags.map((tag) => tag.toLowerCase());
+  for (const entry of indexEntries) {
+    const sourceId = "library";
+    const isFormalLocalEntry = true;
+    if (source === "all") {
+      if (!isFormalLocalEntry) continue;
+    } else if (source !== sourceId) {
+      continue;
+    }
+    const hasImage = Boolean(String(entry?.imageFile ?? "").trim());
+    if (!hasImage) continue;
+    const haystackTags = (Array.isArray(entry?.tags) ? entry.tags : []).map((tag) => String(tag ?? "").toLowerCase());
+    const isImported = isLocalExploreEntryImported(snapshot, entry);
+    if (status === "imported" && !isImported) continue;
+    if (status === "pending" && isImported) continue;
     if (requiredTags.length > 0) {
       if (!requiredTags.every((tag) => haystackTags.includes(tag))) {
         continue;
@@ -722,18 +978,13 @@ const searchLocalExploreEntries = async (snapshot, { query = "", source = "all",
   const pages = Math.max(1, Math.ceil(total / safePerPage));
   const currentPage = Math.min(Math.max(1, Number(page) || 1), pages);
   const start = (currentPage - 1) * safePerPage;
-  const items = filtered.slice(start, start + safePerPage).map((entry) => buildLocalExploreItem(snapshot, entry));
-  const availableTags = [...new Set(filtered.flatMap((entry) => entry.tags))].sort((a, b) => a.localeCompare(b, "zh-Hans-CN"));
-  const availableSources = [...new Set(entries.map((entry) => entry.source))]
-    .map((id) => ({
-      id,
-      label: entries.find((entry) => entry.source === id)?.sourceLabel ?? id
-    }))
-    .sort((left, right) => left.label.localeCompare(right.label, "zh-Hans-CN"));
+  const items = filtered.slice(start, start + safePerPage).map((entry) => buildLocalExploreListItem(snapshot, entry));
+  const availableTags = [...new Set(filtered.flatMap((entry) => Array.isArray(entry?.tags) ? entry.tags : []))].sort((a, b) => a.localeCompare(b, "zh-Hans-CN"));
+  const availableSources = [{ id: "library", label: "library" }];
 
   return {
-    configured: entries.length > 0,
-    sourceConfigured: entries.length > 0,
+    configured: indexEntries.length > 0,
+    sourceConfigured: indexEntries.length > 0,
     items,
     availableTags,
     availableSources,
@@ -747,7 +998,7 @@ const searchLocalExploreEntries = async (snapshot, { query = "", source = "all",
 const searchExploreEntries = async (snapshot, options = {}) => {
   const source = String(options.source ?? "all");
   if (remoteExploreSourceIds.has(source)) {
-    return searchLocalExploreEntries(snapshot, { ...options, source });
+    return loadRemoteExploreSearch(snapshot, { ...options, source });
   }
 
   return searchLocalExploreEntries(snapshot, { ...options, source: source === "all" ? "all" : source });
@@ -759,7 +1010,7 @@ const getExploreDetail = async (snapshot, source, id) => {
     return getLocalExploreDetail(snapshot, source, id);
   }
 
-  if (remoteExploreSourceIds.has(source)) {
+  if (remoteExploreSourceIds.has(source) || builtinExploreSourceIds.has(source)) {
     const importedUrls = collectImportedSourceUrls(snapshot);
     const detail = await fetchExploreItemDetail({
       baseUrl: exploreBaseUrl,
@@ -782,8 +1033,14 @@ const getLocalExploreDetail = async (snapshot, source, id) => {
     throw new Error("这个探索条目还没有本地缓存。");
   }
 
+  const repositorySource = mapExploreEntryToRepositoryUrls(entry);
+  const item = buildLocalExploreItem(snapshot, entry);
+
   return {
-    item: buildLocalExploreItem(snapshot, entry),
+    item: {
+      ...item,
+      openSourceUrl: repositorySource?.blobUrl || item.sourceUrl
+    },
     detail: {
       description: entry.description,
       originalDescription: entry.originalDescription,
@@ -795,9 +1052,9 @@ const getLocalExploreDetail = async (snapshot, source, id) => {
   };
 };
 
-const loadLocalExploreImportPayload = async (entry) => {
+const buildLocalExploreMetadataPayload = (entry) => {
   if (!entry || typeof entry !== "object") return null;
-  const payload = {
+  return {
     spec: "explore-library-v2",
     name: entry.name,
     description: entry.originalDescription || entry.description,
@@ -806,43 +1063,40 @@ const loadLocalExploreImportPayload = async (entry) => {
     first_mes: entry.firstMessage,
     tags: entry.tags
   };
+};
+
+const loadLocalExploreImportPayload = async (entry) => {
+  const metadataPayload = buildLocalExploreMetadataPayload(entry);
+  if (!metadataPayload) return null;
+  const repositorySource = mapExploreEntryToRepositoryUrls(entry);
+  const downloadCandidate = deriveExploreDownloadUrlFromEntry(entry);
+  const repositoryDownload = repositorySource;
+
   return {
     item: {
       name: entry.name,
       imageUrl: entry.imageUrl,
       thumbnailUrl: entry.thumbnailUrl
     },
-    detail: payload,
+    detail: metadataPayload,
     cardBuffer: null,
-    cardContentType: "image/webp",
-    downloadUrl: entry.downloadUrl || entry.sourceUrl || "",
+    cardContentType: path.extname(String(downloadCandidate || "")).toLowerCase() === ".json"
+      ? "application/json; charset=utf-8"
+      : "image/png",
+    downloadUrl:
+      downloadCandidate ||
+      repositoryDownload?.rawUrl ||
+      entry.sourceUrl ||
+      "",
     sourceInfo: buildSourceInfo({
-      name: entry.sourceLabel || entry.source,
-      url: entry.sourceUrl,
-      license: entry.license || undefined
+      name: "LumenTale Source",
+      url: repositorySource?.blobUrl || entry.sourceUrl
     })
   };
 };
 
 const loadExploreImportPayloadWithFallback = async ({ entry, source, id }) => {
   const localPayload = await loadLocalExploreImportPayload(entry);
-  const localDownloadUrl = String(localPayload?.downloadUrl ?? "").trim();
-
-  if (localDownloadUrl) {
-    try {
-      const cardResponse = await fetchWithTimeout(localDownloadUrl, {}, 15000);
-      if (cardResponse.ok) {
-        const contentType = String(cardResponse.headers.get("content-type") ?? "").trim();
-        const cardBuffer = Buffer.from(await cardResponse.arrayBuffer());
-        return {
-          ...localPayload,
-          cardBuffer,
-          cardContentType: contentType
-        };
-      }
-    } catch {}
-  }
-
   if (localPayload) {
     return localPayload;
   }
@@ -854,14 +1108,391 @@ const loadExploreImportPayloadWithFallback = async ({ entry, source, id }) => {
   });
 };
 
+const findImportedWorldPackForSource = (worldPacks = [], sourceUrl = "", worldbookId = "") => {
+  const normalizedSourceUrl = String(sourceUrl ?? "").trim();
+  const normalizedWorldbookId = String(worldbookId ?? "").trim();
+  return (
+    worldPacks.find((pack) => String(pack?.source?.url ?? "").trim() === normalizedSourceUrl) ??
+    worldPacks.find((pack) => normalizedWorldbookId && (pack.worldbookIds ?? []).includes(normalizedWorldbookId)) ??
+    null
+  );
+};
+
+const buildImportedWorldPackFromWorldbook = ({ worldbook, detail, sourceUrl = "", activePresetId = "" }) => ({
+  id: randomUUID(),
+  name: worldbook.name,
+  subtitle: "探索导入世界",
+  description: worldbook.description || detail.item.description || "",
+  tags: normalizeTags(detail.item.tags ?? []),
+  coverColor: "#8a7cc6",
+  coverUrl: "",
+  worldbookIds: [worldbook.id],
+  presetId: activePresetId,
+  openingScene: "",
+  source: sourceUrl
+    ? buildStoredSourceInfo({
+        source: {
+          name: detail.item.sourceLabel || detail.item.source,
+          url: sourceUrl,
+          license: detail.item.license || undefined,
+          localPath: worldbook?.source?.localPath
+        },
+        fallbackName: detail.item.sourceLabel || detail.item.source || "探索导入"
+      })
+    : undefined,
+  createdAt: now(),
+  updatedAt: now()
+});
+
+const buildRepositoryBlobUrl = (relativePath = "") =>
+  `https://github.com/${cardRepositoryOwner}/${cardRepositoryName}/blob/${cardRepositoryBranch}/${relativePath
+    .split("/")
+    .map(encodeURIComponent)
+    .join("/")}`;
+
+const buildRepositoryRawUrl = (relativePath = "") =>
+  `https://raw.githubusercontent.com/${cardRepositoryOwner}/${cardRepositoryName}/${cardRepositoryBranch}/${relativePath
+    .split("/")
+    .map(encodeURIComponent)
+    .join("/")}`;
+
+const githubBlobUrlToRawUrl = (value = "") => {
+  const normalized = String(value ?? "").trim();
+  const match = normalized.match(/^https:\/\/github\.com\/([^/]+)\/([^/]+)\/blob\/([^/]+)\/(.+)$/i);
+  if (!match) return normalized;
+  const [, owner, repo, branch, relativePath] = match;
+  return `https://raw.githubusercontent.com/${owner}/${repo}/${branch}/${relativePath}`;
+};
+
+const mapLocalSourceUrlToRepositoryUrls = (sourceUrl = "") => {
+  const normalizedSourceUrl = String(sourceUrl ?? "").trim();
+  if (!normalizedSourceUrl.startsWith("file://")) {
+    return null;
+  }
+
+  const filePath = decodeURIComponent(new URL(normalizedSourceUrl).pathname);
+  const resolvedPath = path.resolve(filePath);
+  const sourceCharactersDir = path.join(sourceRootDir, "characters");
+  const sourceWorldsDir = path.join(sourceRootDir, "worlds");
+
+  let relativePath = "";
+  if (isPathWithinDirectory(resolvedPath, sourceCharactersDir)) {
+    relativePath = `characters/${path.relative(sourceCharactersDir, resolvedPath).replace(/\\/g, "/")}`;
+  } else if (isPathWithinDirectory(resolvedPath, sourceWorldsDir)) {
+    relativePath = `worlds/${path.relative(sourceWorldsDir, resolvedPath).replace(/\\/g, "/")}`;
+  }
+
+  if (!relativePath || relativePath.startsWith("..")) {
+    return null;
+  }
+
+  return {
+    blobUrl: buildRepositoryBlobUrl(relativePath),
+    rawUrl: buildRepositoryRawUrl(relativePath),
+    relativePath
+  };
+};
+
+const resolveExploreEntryRepositoryRelativePath = (entry = {}) => {
+  return buildExploreRepositoryRelativePath(entry);
+};
+
+const mapExploreEntryToRepositoryUrls = (entry = {}) => {
+  const relativePath = resolveExploreEntryRepositoryRelativePath(entry);
+  if (!relativePath) return null;
+  return {
+    blobUrl: buildRepositoryBlobUrl(relativePath),
+    rawUrl: buildRepositoryRawUrl(relativePath),
+    relativePath
+  };
+};
+
+const deriveExploreDownloadUrlFromEntry = (entry) => {
+  const explicitDownloadUrl = String(entry?.downloadUrl ?? "").trim();
+  if (
+    explicitDownloadUrl &&
+    !explicitDownloadUrl.startsWith("/api/explore/items/") &&
+    !explicitDownloadUrl.startsWith("file://") &&
+    !explicitDownloadUrl.includes("github.com/lovodllt/LumenTale_card/blob/")
+  ) {
+    return explicitDownloadUrl;
+  }
+
+  const sourceUrl = String(entry?.sourceUrl ?? "").trim();
+  if (sourceUrl.startsWith("file://")) {
+    return sourceUrl;
+  }
+
+  if (sourceUrl.includes("https://github.com/") && sourceUrl.includes("/blob/")) {
+    const rawUrl = githubBlobUrlToRawUrl(sourceUrl);
+    if (String(entry?.source ?? "").trim() === "github-st-presets" && String(entry?.type ?? "").trim() === "character") {
+      return rawUrl.replace(/\.json$/i, ".png");
+    }
+    return rawUrl;
+  }
+
+  return explicitDownloadUrl || sourceUrl;
+};
+
+const resolveExplorePayloadSourceUrl = ({ payload, detail }) => {
+  const detailOpenSourceUrl = String(detail?.item?.openSourceUrl ?? "").trim();
+  const payloadSourceUrl = String(payload?.sourceInfo?.url ?? "").trim();
+  const detailSourceUrl = String(detail?.item?.sourceUrl ?? "").trim();
+  const preferredSourceUrl = detailOpenSourceUrl || detailSourceUrl || payloadSourceUrl;
+  const mapped = mapLocalSourceUrlToRepositoryUrls(preferredSourceUrl || payloadSourceUrl);
+  if (mapped) {
+    return mapped.blobUrl;
+  }
+  return preferredSourceUrl || payloadSourceUrl;
+};
+
+const resolveExploreDownloadUrl = ({ payload, detail }) => {
+  const explicitDownloadUrl = String(payload?.downloadUrl ?? "").trim();
+  const isInternalDownloadUrl = explicitDownloadUrl.startsWith("/api/explore/items/");
+  if (explicitDownloadUrl.startsWith("file://")) {
+    return explicitDownloadUrl;
+  }
+  if (
+    explicitDownloadUrl &&
+    !explicitDownloadUrl.startsWith("file://") &&
+    !isInternalDownloadUrl &&
+    !explicitDownloadUrl.includes("github.com/lovodllt/LumenTale_card/blob/")
+  ) {
+    return explicitDownloadUrl;
+  }
+
+  const mapped = mapLocalSourceUrlToRepositoryUrls(String(payload?.sourceInfo?.url ?? detail?.item?.sourceUrl ?? "").trim());
+  if (mapped) {
+    return mapped.rawUrl;
+  }
+
+  return explicitDownloadUrl || "";
+};
+const isExternalExploreImportUrl = (value = "") => /^(https?|file):\/\//i.test(String(value ?? "").trim());
+
+const buildSourceUrlAliases = (sourceUrl = "") => {
+  const aliases = new Set();
+  const normalized = String(sourceUrl ?? "").trim();
+  if (!normalized) return aliases;
+  aliases.add(normalized);
+
+  const mapped = mapLocalSourceUrlToRepositoryUrls(normalized);
+  if (mapped) {
+    aliases.add(mapped.blobUrl);
+    aliases.add(mapped.rawUrl);
+  }
+
+  if (normalized.includes("https://github.com/") && normalized.includes("/blob/")) {
+    aliases.add(
+      normalized.replace("https://github.com/", "https://raw.githubusercontent.com/").replace("/blob/", "/")
+    );
+  }
+
+  if (normalized.includes("https://raw.githubusercontent.com/")) {
+    aliases.add(
+      normalized
+        .replace("https://raw.githubusercontent.com/", "https://github.com/")
+        .replace(new RegExp(`/${cardRepositoryBranch}/`), `/blob/${cardRepositoryBranch}/`)
+    );
+  }
+
+  return aliases;
+};
+
+const sourceUrlMatches = (left = "", right = "") => {
+  const leftAliases = buildSourceUrlAliases(left);
+  const rightAliases = buildSourceUrlAliases(right);
+  for (const value of leftAliases) {
+    if (rightAliases.has(value)) return true;
+  }
+  return false;
+};
+
+const importedSourceUrlSetMatches = (importedSourceUrls, sourceUrl = "") => {
+  for (const importedSourceUrl of importedSourceUrls) {
+    if (sourceUrlMatches(importedSourceUrl, sourceUrl)) {
+      return true;
+    }
+  }
+  return false;
+};
+
+const buildExploreIdentityAliases = (item = {}, type = "character") => {
+  const displayFields = buildCardDisplayFields({
+    name: item?.name,
+    cardName: item?.cardName,
+    description: item?.description,
+    originalDescription: item?.originalDescription,
+    type,
+    summaryLimit: 92
+  });
+  return new Set(
+    [item?.name, item?.originalName, item?.cardName, displayFields.name, displayFields.cardName]
+      .map((value) => String(value ?? "").trim().toLowerCase())
+      .filter(Boolean)
+  );
+};
+
+const sourceHasExistingLocalCopy = (source = {}) => {
+  if (!source || typeof source !== "object") return false;
+  const resolvedLocalPath = resolveImportSourcePath(String(source.localPath ?? "").trim());
+  return Boolean(resolvedLocalPath) && existsSync(resolvedLocalPath);
+};
+
+const resolveRepositoryLocalSourcePath = (entry = {}) => {
+  const relativePath = buildExploreRepositoryRelativePath(entry);
+  if (!relativePath) return "";
+  const targetPath = path.join(sourceRootDir, relativePath);
+  return existsSync(targetPath) ? targetPath : "";
+};
+
+const resolveSourceUrlToLocalRepositoryFile = (sourceUrl = "", fallbackEntry = {}) => {
+  const normalizedSourceUrl = String(sourceUrl ?? "").trim();
+  if (normalizedSourceUrl.startsWith("file://")) {
+    try {
+      const filePath = decodeURIComponent(new URL(normalizedSourceUrl).pathname);
+      if (existsSync(filePath)) {
+        return path.resolve(filePath);
+      }
+    } catch {}
+  }
+
+  return resolveRepositoryLocalSourcePath(fallbackEntry);
+};
+
+const collectAvailableImportedSourceUrls = (snapshot = {}) => {
+  const urls = new Set();
+  for (const character of snapshot.characters ?? []) {
+    if (!sourceHasExistingLocalCopy(character?.source)) continue;
+    const sourceUrl = String(character?.source?.url ?? "").trim();
+    if (sourceUrl) urls.add(sourceUrl);
+  }
+  for (const worldbook of snapshot.worldbooks ?? []) {
+    if (!sourceHasExistingLocalCopy(worldbook?.source)) continue;
+    const sourceUrl = String(worldbook?.source?.url ?? "").trim();
+    if (sourceUrl) urls.add(sourceUrl);
+  }
+  return urls;
+};
+
+const importedIdentityMatches = (snapshot = {}, entry = {}) => {
+  const entryType = String(entry?.type ?? "").trim() === "worldbook" ? "worldbook" : "character";
+  const importedItems = (entryType === "worldbook" ? snapshot.worldbooks ?? [] : snapshot.characters ?? []).filter((item) =>
+    sourceHasExistingLocalCopy(item?.source)
+  );
+  const entryAliases = buildExploreIdentityAliases(entry, entryType);
+  if (entryAliases.size === 0) {
+    return false;
+  }
+
+  return importedItems.some((item) => {
+    const itemAliases = buildExploreIdentityAliases(item, entryType);
+    for (const alias of entryAliases) {
+      if (itemAliases.has(alias)) {
+        return true;
+      }
+    }
+    return false;
+  });
+};
+
+const isLocalExploreEntryImported = (snapshot = {}, entry = {}) => {
+  const importedSourceUrls = collectAvailableImportedSourceUrls(snapshot);
+  return (
+    importedSourceUrlSetMatches(importedSourceUrls, String(entry?.sourceUrl ?? "").trim()) ||
+    importedIdentityMatches(snapshot, entry)
+  );
+};
+
+const readRepositoryTrackedFile = async (relativePath = "") => {
+  const normalizedRelativePath = String(relativePath ?? "").replace(/\\/g, "/").replace(/^\/+/, "");
+  if (!normalizedRelativePath || normalizedRelativePath.startsWith("..")) {
+    throw new Error("仓库文件路径无效。");
+  }
+
+  const { stdout } = await execFileAsync(
+    "git",
+    ["show", `HEAD:${normalizedRelativePath}`],
+    { cwd: projectRoot, encoding: "buffer", maxBuffer: 32 * 1024 * 1024 }
+  );
+  return Buffer.from(stdout);
+};
+
+const contentTypeFromPath = (filePath = "") => {
+  const ext = path.extname(String(filePath ?? "")).toLowerCase();
+  if (ext === ".json") return "application/json; charset=utf-8";
+  if (ext === ".png") return "image/png";
+  if (ext === ".webp") return "image/webp";
+  if (ext === ".jpg" || ext === ".jpeg") return "image/jpeg";
+  return "application/octet-stream";
+};
+
+const fetchRepositoryAsset = async ({ url = "", fallbackRelativePath = "" } = {}) => {
+  const normalizedUrl = String(url ?? "").trim();
+  if (fallbackRelativePath) {
+    const localRepositoryPath = path.join(sourceRootDir, fallbackRelativePath);
+    if (existsSync(localRepositoryPath)) {
+      return {
+        buffer: await fs.readFile(localRepositoryPath),
+        contentType: contentTypeFromPath(localRepositoryPath),
+        resolvedUrl: pathToFileURL(localRepositoryPath).href
+      };
+    }
+  }
+  if (normalizedUrl.startsWith("file://")) {
+    const filePath = decodeURIComponent(new URL(normalizedUrl).pathname);
+    return {
+      buffer: await fs.readFile(filePath),
+      contentType: contentTypeFromPath(filePath),
+      resolvedUrl: normalizedUrl
+    };
+  }
+  if (normalizedUrl.includes("https://github.com/") && normalizedUrl.includes("/blob/")) {
+    const rawUrl = githubBlobUrlToRawUrl(normalizedUrl);
+    try {
+      const response = await fetchWithTimeout(rawUrl, {}, 15000);
+      if (response.ok) {
+        return {
+          buffer: Buffer.from(await response.arrayBuffer()),
+          contentType: response.headers.get("content-type") ?? contentTypeFromPath(rawUrl),
+          resolvedUrl: rawUrl
+        };
+      }
+    } catch {}
+  }
+  if (/^https?:\/\//i.test(normalizedUrl)) {
+    try {
+      const response = await fetchWithTimeout(normalizedUrl, {}, 15000);
+      if (response.ok) {
+        return {
+          buffer: Buffer.from(await response.arrayBuffer()),
+          contentType: response.headers.get("content-type") ?? contentTypeFromPath(normalizedUrl),
+          resolvedUrl: normalizedUrl
+        };
+      }
+    } catch {}
+  }
+
+  if (fallbackRelativePath) {
+    const buffer = await readRepositoryTrackedFile(fallbackRelativePath);
+    return {
+      buffer,
+      contentType: contentTypeFromPath(fallbackRelativePath),
+      resolvedUrl: normalizedUrl || buildRepositoryRawUrl(fallbackRelativePath)
+    };
+  }
+
+  throw new Error("仓库源文件不可用。");
+};
+
 const fetchExploreImageSource = async ({ source, id, variant = "thumb" }) => {
-  const diskPath = getLocalExploreDiskImagePath(source, id);
-  try {
+  const diskPath = await resolveLocalExploreImagePath(source, id);
+  if (diskPath) {
     const buffer = await fs.readFile(diskPath);
     return { buffer, fromDisk: true };
-  } catch {}
+  }
 
-  if (!remoteExploreSourceIds.has(source)) {
+  if (!remoteExploreSourceIds.has(source) && !builtinExploreSourceIds.has(source)) {
     throw new Error("这个探索条目还没有图片缓存。");
   }
 
@@ -1039,22 +1670,37 @@ const normalizeProviderSecret = (incomingProvider, existingProvider) => {
 };
 
 const normalizeProvider = (provider = {}) => {
+  const importedModels = Array.isArray(provider?.importedModels)
+    ? provider.importedModels
+        .map((model) => ({
+          id: String(model?.id ?? "").trim(),
+          label: String(model?.label ?? model?.id ?? "").trim(),
+          ownedBy: String(model?.ownedBy ?? "").trim()
+        }))
+        .filter((model) => model.id)
+    : [];
   const baseUrl = String(provider.baseUrl ?? "").trim();
-  if (!baseUrl) return { ...provider, baseUrl };
+  const normalized = {
+    ...provider,
+    baseUrl,
+    importedModels,
+    status: normalizeProviderStatus(provider)
+  };
+  if (!baseUrl) return normalized;
 
   try {
     const url = new URL(baseUrl);
     if (url.hostname === "xcode.best") {
       return {
-        ...provider,
+        ...normalized,
         baseUrl: "https://api.xcode.best/v1"
       };
     }
   } catch {
-    return { ...provider, baseUrl };
+    return normalized;
   }
 
-  return { ...provider, baseUrl };
+  return normalized;
 };
 
 const buildExportPresetsForProvider = (data, providerId = "", providerName = "") =>
@@ -1148,6 +1794,7 @@ const exportConversationPayload = (data, conversation) => {
       presetName: preset?.name ?? "",
       providerName: provider?.name ?? "",
       model: preset?.model ?? "",
+      imageGenerationEnabled: normalizedConversation.imageGenerationEnabled === true,
       temperature: preset?.temperature ?? 0.7,
       topP: preset?.topP ?? 0.9,
       maxTokens: preset?.maxTokens ?? 1024,
@@ -1226,7 +1873,9 @@ const extensionByMime = {
   "image/webp": ".webp",
   "image/gif": ".gif",
   "image/svg+xml": ".svg",
-  "image/avif": ".avif"
+  "image/avif": ".avif",
+  "application/json": ".json",
+  "text/json": ".json"
 };
 
 const looksMojibake = (value) => /(?:Ã|Â|æ|å|ç|ð|�)/.test(String(value ?? ""));
@@ -1238,6 +1887,310 @@ const saveBufferToUploads = async (buffer, mimeType = "", originalName = "explor
   await fs.writeFile(path.join(uploadDir, fileName), buffer);
   return `/uploads/${fileName}`;
 };
+const normalizeMimeType = (value = "") => String(value ?? "").split(";")[0].trim().toLowerCase();
+const sanitizeImportSourceSlug = (value, fallback = "imported-item") => {
+  const normalized = String(value ?? "")
+    .normalize("NFKD")
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+  return normalized || fallback;
+};
+const basenameFromSourceUrl = (sourceUrl = "") => {
+  const normalized = String(sourceUrl ?? "").trim();
+  if (!normalized) return "";
+  try {
+    return path.basename(decodeURIComponent(new URL(normalized).pathname));
+  } catch {
+    return path.basename(normalized);
+  }
+};
+const inferImportSourceExtension = ({
+  originalName = "",
+  mimeType = "",
+  sourceUrl = "",
+  fallbackExtension = ".json"
+} = {}) => {
+  const nameExt = path.extname(String(originalName ?? "")).toLowerCase();
+  if (/^\.[a-z0-9]{1,8}$/i.test(nameExt)) return nameExt;
+
+  const sourceExt = path.extname(basenameFromSourceUrl(sourceUrl)).toLowerCase();
+  if (/^\.[a-z0-9]{1,8}$/i.test(sourceExt)) return sourceExt;
+
+  const mimeExt = extensionByMime[normalizeMimeType(mimeType)];
+  if (mimeExt) return mimeExt;
+
+  return fallbackExtension;
+};
+const saveImportedSourceFile = async ({
+  kind = "character",
+  buffer,
+  label = "",
+  originalName = "",
+  mimeType = "",
+  sourceUrl = "",
+  fallbackExtension = ".json"
+} = {}) => {
+  if (!Buffer.isBuffer(buffer) || buffer.length === 0) {
+    throw new Error("导入源文件为空，无法保存。");
+  }
+
+  const targetDir = kind === "worldbook" ? importWorldbookSourceDir : importCharacterSourceDir;
+  const ext = inferImportSourceExtension({ originalName, mimeType, sourceUrl, fallbackExtension });
+  const fileName = `${sanitizeImportSourceSlug(label, kind)}-${randomUUID()}${ext}`;
+  const targetPath = path.join(targetDir, fileName);
+  await fs.mkdir(targetDir, { recursive: true });
+  await fs.writeFile(targetPath, buffer);
+  return targetPath;
+};
+const createImportSourceJsonBuffer = (payload) => Buffer.from(JSON.stringify(payload ?? {}, null, 2), "utf8");
+const normalizeImportSourceRelativePath = (value = "") => {
+  const normalized = String(value ?? "").trim().replace(/\\/g, "/").replace(/^\/+/, "");
+  if (!normalized) return "";
+  return normalized.startsWith(importSourceRootPrefix) ? normalized : normalized.replace(/^import-sources\//, importSourceRootPrefix);
+};
+const toStoredImportSourcePath = (value = "") => {
+  const normalized = String(value ?? "").trim();
+  if (!normalized) return "";
+  if (path.isAbsolute(normalized)) {
+    const relativeToDataDir = path.relative(dataDir, path.resolve(normalized)).replace(/\\/g, "/");
+    if (!relativeToDataDir.startsWith("..") && relativeToDataDir.startsWith(importSourceRootPrefix)) {
+      return normalizeImportSourceRelativePath(relativeToDataDir);
+    }
+  }
+  return normalizeImportSourceRelativePath(normalized);
+};
+const resolveImportSourcePath = (value = "") => {
+  const normalized = String(value ?? "").trim();
+  if (!normalized) return "";
+  if (path.isAbsolute(normalized)) return normalized;
+  const relativePath = normalizeImportSourceRelativePath(normalized);
+  return relativePath ? path.join(dataDir, relativePath) : "";
+};
+const isPathWithinDirectory = (targetPath = "", baseDir = "") => {
+  const resolvedTarget = path.resolve(String(targetPath ?? ""));
+  const resolvedBase = path.resolve(String(baseDir ?? ""));
+  const relativePath = path.relative(resolvedBase, resolvedTarget);
+  return relativePath === "" || (!relativePath.startsWith("..") && !path.isAbsolute(relativePath));
+};
+const revealFileInLinuxFileManager = async (targetPath = "") => {
+  const targetUri = pathToFileURL(targetPath).href;
+  const parentUri = pathToFileURL(path.dirname(targetPath)).href;
+
+  for (const [command, args] of [
+    [
+      "gdbus",
+      [
+        "call",
+        "--session",
+        "--dest",
+        "org.freedesktop.FileManager1",
+        "--object-path",
+        "/org/freedesktop/FileManager1",
+        "--method",
+        "org.freedesktop.FileManager1.ShowItems",
+        `[\"${targetUri}\"]`,
+        ""
+      ]
+    ],
+    [
+      "dbus-send",
+      [
+        "--session",
+        "--dest=org.freedesktop.FileManager1",
+        "--type=method_call",
+        "--print-reply",
+        "/org/freedesktop/FileManager1",
+        "org.freedesktop.FileManager1.ShowItems",
+        `array:string:${targetUri}`,
+        "string:"
+      ]
+    ]
+  ]) {
+    try {
+      await execFileAsync(command, args);
+      return { ok: true, mode: "reveal" };
+    } catch {}
+  }
+
+  for (const [command, args] of [
+    ["xdg-open", [parentUri]],
+    ["gio", ["open", parentUri]]
+  ]) {
+    try {
+      await execFileAsync(command, args);
+      return { ok: true, mode: "open-directory" };
+    } catch {}
+  }
+
+  throw new Error("当前系统缺少可用的文件管理器定位能力。");
+};
+const revealFileInHostEnvironment = async (filePath = "") => {
+  const targetPath = path.resolve(String(filePath ?? "").trim());
+  if (!targetPath) {
+    throw new Error("无效的本地文件路径。");
+  }
+  if (!isPathWithinDirectory(targetPath, dataDir)) {
+    throw new Error("只能打开当前应用数据目录中的文件。");
+  }
+
+  let targetExists = false;
+  try {
+    await fs.access(targetPath);
+    targetExists = true;
+  } catch {}
+
+  let targetStats = null;
+  if (targetExists) {
+    try {
+      targetStats = await fs.stat(targetPath);
+    } catch {}
+  }
+
+  if (targetStats?.isDirectory()) {
+    if (process.platform === "win32") {
+      await execFileAsync("explorer.exe", [path.normalize(targetPath)]);
+      return { ok: true, mode: "open-directory" };
+    }
+
+    if (process.platform === "darwin") {
+      await execFileAsync("open", [targetPath]);
+      return { ok: true, mode: "open-directory" };
+    }
+
+    for (const [command, args] of [
+      ["xdg-open", [targetPath]],
+      ["gio", ["open", targetPath]]
+    ]) {
+      try {
+        await execFileAsync(command, args);
+        return { ok: true, mode: "open-directory" };
+      } catch {}
+    }
+
+    throw new Error("当前系统缺少可用的目录打开程序。");
+  }
+
+  const parentDir = path.dirname(targetPath);
+  try {
+    await fs.access(parentDir);
+  } catch {
+    throw new Error("本地目录不存在。");
+  }
+  if (!isPathWithinDirectory(parentDir, dataDir)) {
+    throw new Error("只能打开当前应用数据目录中的目录。");
+  }
+
+  if (process.platform === "win32") {
+    if (targetExists) {
+      await execFileAsync("explorer.exe", ["/select,", path.normalize(targetPath)]);
+      return { ok: true, mode: "reveal" };
+    }
+    await execFileAsync("explorer.exe", [path.normalize(parentDir)]);
+    return { ok: true, mode: "open-directory" };
+  }
+
+  if (process.platform === "darwin") {
+    if (targetExists) {
+      await execFileAsync("open", ["-R", targetPath]);
+      return { ok: true, mode: "reveal" };
+    }
+    await execFileAsync("open", [parentDir]);
+    return { ok: true, mode: "open-directory" };
+  }
+
+  if (targetExists) {
+    return revealFileInLinuxFileManager(targetPath);
+  }
+
+  for (const [command, args] of [
+    ["xdg-open", [parentDir]],
+    ["gio", ["open", parentDir]]
+  ]) {
+    try {
+      await execFileAsync(command, args);
+      return { ok: true, mode: "open-directory" };
+    } catch {}
+  }
+
+  throw new Error("当前系统缺少可用的目录打开程序。");
+};
+const buildStoredSourceInfo = ({ source = {}, fallbackName = "本地导入", localPath = "" } = {}) => {
+  const name = String(source?.name ?? "").trim() || fallbackName;
+  const url = String(source?.url ?? "").trim();
+  const license = String(source?.license ?? "").trim();
+  const normalizedLocalPath = toStoredImportSourcePath(String(source?.localPath ?? localPath ?? "").trim());
+
+  return {
+    name,
+    url,
+    ...(license ? { license } : {}),
+    ...(normalizedLocalPath ? { localPath: normalizedLocalPath } : {})
+  };
+};
+const mergeSourceInfo = (...sources) => {
+  const merged = {};
+  for (const source of sources) {
+    if (!source || typeof source !== "object") continue;
+    const name = String(source.name ?? "").trim();
+    const url = String(source.url ?? "").trim();
+    const license = String(source.license ?? "").trim();
+    const localPath = toStoredImportSourcePath(String(source.localPath ?? "").trim());
+    if (!merged.name && name) merged.name = name;
+    if (!merged.url && url) merged.url = url;
+    if (!merged.license && license) merged.license = license;
+    if (!merged.localPath && localPath) merged.localPath = localPath;
+  }
+  return Object.keys(merged).length > 0 ? merged : null;
+};
+const localSourceFileExists = async (localPath = "") => {
+  const normalized = resolveImportSourcePath(localPath);
+  if (!normalized) return false;
+  try {
+    await fs.access(normalized);
+    return true;
+  } catch {
+    return false;
+  }
+};
+const materializeResponseSourceInfo = (source) => {
+  if (!source || typeof source !== "object") return source ?? null;
+  const storedRelativePath = toStoredImportSourcePath(source.localPath);
+  const localPath = resolveImportSourcePath(storedRelativePath || source.localPath);
+  return {
+    ...source,
+    ...(storedRelativePath ? { localPathRelative: storedRelativePath } : {}),
+    ...(localPath ? { localPath } : {})
+  };
+};
+const materializeResponseCharacter = (character) =>
+  character
+    ? {
+        ...character,
+        source: materializeResponseSourceInfo(character.source)
+      }
+    : character;
+const materializeResponseWorldbook = (worldbook) =>
+  worldbook
+    ? {
+        ...worldbook,
+        source: materializeResponseSourceInfo(worldbook.source)
+      }
+    : worldbook;
+const materializeResponseWorldPack = (worldPack) =>
+  worldPack
+    ? {
+        ...worldPack,
+        source: materializeResponseSourceInfo(worldPack.source)
+      }
+    : worldPack;
+const materializeResponseSnapshot = (data) => ({
+  ...data,
+  characters: (data.characters ?? []).map(materializeResponseCharacter),
+  worldbooks: (data.worldbooks ?? []).map(materializeResponseWorldbook),
+  worldPacks: (data.worldPacks ?? []).map(materializeResponseWorldPack)
+});
 
 const isPngUpload = (file) =>
   Boolean(file) &&
@@ -1252,6 +2205,14 @@ const readUploadedJson = (file, label) => {
   } catch {
     throw new Error(`${label} 不是有效的 JSON 文件。`);
   }
+};
+
+const readUploadedStructuredPayload = (file, label) => {
+  if (!file) {
+    throw new Error(`No ${label} uploaded.`);
+  }
+
+  return isPngUpload(file) ? parsePngCharacterCard(file.buffer) : readUploadedJson(file, label);
 };
 
 const materializeWorldbookForImport = (payload) => ({
@@ -1287,6 +2248,323 @@ const backupStoreFile = async () => {
     await fs.writeFile(backupPath, JSON.stringify(store.exportSnapshot(), null, 2), "utf8");
   }
   return backupPath;
+};
+
+const normalizeBackupSelection = (selection = {}) => {
+  const raw = selection && typeof selection === "object" ? selection : {};
+  return {
+    charactersAndWorlds: raw.charactersAndWorlds !== false,
+    conversations: raw.conversations !== false,
+    providersAndPresets: raw.providersAndPresets !== false,
+    assets: raw.assets !== false,
+    importSources: raw.importSources !== false,
+    secrets: raw.secrets === true
+  };
+};
+
+const applyBackupSelectionToSnapshot = (snapshot, selection) => {
+  const selected = normalizeBackupSelection(selection);
+  const nextSnapshot = structuredClone(snapshot);
+
+  if (!selected.charactersAndWorlds) {
+    nextSnapshot.characters = [];
+    nextSnapshot.worldbooks = [];
+    nextSnapshot.worldPacks = [];
+  }
+  if (!selected.conversations) {
+    nextSnapshot.conversations = [];
+  }
+  if (!selected.providersAndPresets) {
+    nextSnapshot.providers = [];
+    nextSnapshot.presets = [];
+  }
+  if (!selected.assets) {
+    nextSnapshot.assets = [];
+  }
+
+  return nextSnapshot;
+};
+
+const collectBackupFileEntries = (snapshot, selection) => {
+  const selected = normalizeBackupSelection(selection);
+  const entries = [];
+
+  if (selected.assets) {
+    const assetUrls = collectReferencedAssetUrls(snapshot);
+    for (const assetUrl of assetUrls) {
+      if (!String(assetUrl).startsWith("/uploads/")) continue;
+      entries.push({
+        absolutePath: path.join(uploadDir, path.basename(assetUrl)),
+        archivePath: `uploads/${path.basename(assetUrl)}`
+      });
+    }
+  }
+
+  if (selected.importSources) {
+    const importSourcePaths = new Set();
+    for (const item of [...(snapshot.characters ?? []), ...(snapshot.worldbooks ?? []), ...(snapshot.worldPacks ?? [])]) {
+      const resolvedPath = resolveImportSourcePath(item?.source?.localPath ?? "");
+      if (!resolvedPath) continue;
+      importSourcePaths.add(resolvedPath);
+    }
+    for (const absolutePath of importSourcePaths) {
+      if (!isPathWithinDirectory(absolutePath, importSourceRootDir)) continue;
+      const relativePath = path.relative(importSourceRootDir, absolutePath).replace(/\\/g, "/");
+      entries.push({
+        absolutePath,
+        archivePath: `import-sources/${relativePath}`
+      });
+    }
+  }
+
+  return entries;
+};
+
+const buildBackupArchive = async ({ snapshot, selection, providerSecrets }) => {
+  const selected = normalizeBackupSelection(selection);
+  const zipfile = new yazl.ZipFile();
+  const outputBuffer = bufferFromStream(zipfile.outputStream);
+  const filteredSnapshot = applyBackupSelectionToSnapshot(snapshot, selected);
+  const manifest = {
+    format: "lumentale-backup",
+    version: 1,
+    createdAt: now(),
+    selection: selected,
+    snapshot: filteredSnapshot
+  };
+
+  zipfile.addBuffer(Buffer.from(JSON.stringify(manifest, null, 2), "utf8"), "manifest.json");
+
+  if (selected.secrets) {
+    zipfile.addBuffer(
+      Buffer.from(JSON.stringify({ providerApiKeys: providerSecrets ?? {} }, null, 2), "utf8"),
+      "provider-secrets.json"
+    );
+  }
+
+  const fileEntries = collectBackupFileEntries(snapshot, selected);
+  for (const entry of fileEntries) {
+    try {
+      const buffer = await fs.readFile(entry.absolutePath);
+      zipfile.addBuffer(buffer, entry.archivePath);
+    } catch {}
+  }
+
+  zipfile.end();
+  return outputBuffer;
+};
+
+const readBackupArchive = async (buffer) => {
+  const zip = await yauzl.fromBuffer(buffer);
+  const entries = [];
+  for await (const entry of zip) {
+    if (/\/$/.test(entry.filename)) continue;
+    const stream = await entry.openReadStream();
+    const fileBuffer = await bufferFromStream(stream);
+    entries.push({ path: entry.filename.replace(/^\.?\//, ""), buffer: fileBuffer });
+  }
+  await zip.close();
+
+  const manifestEntry = entries.find((entry) => path.posix.basename(entry.path).toLowerCase() === "manifest.json");
+  if (!manifestEntry) {
+    throw new Error("备份文件缺少 manifest.json。");
+  }
+
+  let manifest;
+  try {
+    manifest = JSON.parse(manifestEntry.buffer.toString("utf8"));
+  } catch {
+    throw new Error("备份清单不是有效的 JSON。");
+  }
+
+  const secretsEntry = entries.find((entry) => path.posix.basename(entry.path).toLowerCase() === "provider-secrets.json");
+
+  return {
+    manifest,
+    providerSecrets: secretsEntry ? JSON.parse(secretsEntry.buffer.toString("utf8"))?.providerApiKeys ?? {} : {},
+    fileEntries: entries.filter((entry) => entry !== manifestEntry && entry !== secretsEntry)
+  };
+};
+
+const persistBackupArchiveFiles = async (fileEntries = []) => {
+  const restoredUploads = new Set();
+  const restoredImportSources = new Set();
+
+  for (const entry of fileEntries) {
+    const normalizedPath = String(entry.path ?? "").replace(/^\.?\//, "");
+    if (normalizedPath.startsWith("uploads/")) {
+      const targetPath = path.join(uploadDir, path.posix.basename(normalizedPath));
+      await fs.mkdir(path.dirname(targetPath), { recursive: true });
+      await fs.writeFile(targetPath, entry.buffer);
+      restoredUploads.add(`/uploads/${path.posix.basename(normalizedPath)}`);
+      continue;
+    }
+
+    if (normalizedPath.startsWith("import-sources/")) {
+      const relativePath = normalizedPath.slice("import-sources/".length);
+      if (!relativePath || relativePath.startsWith("..")) continue;
+      const targetPath = path.join(importSourceRootDir, relativePath);
+      await fs.mkdir(path.dirname(targetPath), { recursive: true });
+      await fs.writeFile(targetPath, entry.buffer);
+      restoredImportSources.add(toStoredImportSourcePath(targetPath));
+    }
+  }
+
+  return { restoredUploads, restoredImportSources };
+};
+
+const backupFileLooksLikeZip = (file) => {
+  if (!file?.buffer || file.buffer.length < 4) return false;
+  return file.buffer[0] === 0x50 && file.buffer[1] === 0x4b;
+};
+
+const rehydrateImportedSourcesIntoStore = async () => {
+  const snapshot = store.snapshot();
+  let charactersUpdated = 0;
+  let worldbooksUpdated = 0;
+  let charactersSkipped = 0;
+  let worldbooksSkipped = 0;
+
+  const nextCharacterSources = new Map();
+  for (const character of snapshot.characters ?? []) {
+    try {
+      if (!character?.source?.url || sourceHasExistingLocalCopy(character.source)) {
+        if (character?.source?.url) charactersSkipped += 1;
+        continue;
+      }
+      const fallbackEntry = {
+        id: character.id,
+        type: "character",
+        name: character.name,
+        sourceUrl: character.source.url
+      };
+      const localRepositoryFile = resolveSourceUrlToLocalRepositoryFile(character.source.url, fallbackEntry);
+      const sourceAsset = await fetchRepositoryAsset({
+        url: localRepositoryFile ? pathToFileURL(localRepositoryFile).href : character.source.url,
+        fallbackRelativePath: buildExploreRepositoryRelativePath(fallbackEntry)
+      });
+      const sourceExt = path
+        .extname(basenameFromSourceUrl(sourceAsset.resolvedUrl || character.source.url || localRepositoryFile))
+        .toLowerCase();
+      const localPath = await saveImportedSourceFile({
+        kind: "character",
+        buffer: sourceAsset.buffer,
+        label: character.name || "character-import",
+        originalName:
+          basenameFromSourceUrl(sourceAsset.resolvedUrl || character.source.url || localRepositoryFile) ||
+          `${character.name || "character-import"}${sourceExt || ".json"}`,
+        mimeType: sourceAsset.contentType ?? "",
+        sourceUrl: character.source.url,
+        fallbackExtension: sourceExt || ".json"
+      });
+      nextCharacterSources.set(
+        character.id,
+        buildStoredSourceInfo({
+          source: character.source,
+          fallbackName: character.source.name || "本地导入",
+          localPath
+        })
+      );
+      charactersUpdated += 1;
+    } catch {
+      charactersSkipped += 1;
+    }
+  }
+
+  const nextWorldbookSources = new Map();
+  for (const worldbook of snapshot.worldbooks ?? []) {
+    try {
+      if (!worldbook?.source?.url || sourceHasExistingLocalCopy(worldbook.source)) {
+        if (worldbook?.source?.url) worldbooksSkipped += 1;
+        continue;
+      }
+      const fallbackEntry = {
+        id: worldbook.id,
+        type: "worldbook",
+        name: worldbook.name,
+        sourceUrl: worldbook.source.url
+      };
+      const localRepositoryFile = resolveSourceUrlToLocalRepositoryFile(worldbook.source.url, fallbackEntry);
+      const sourceAsset = await fetchRepositoryAsset({
+        url: localRepositoryFile ? pathToFileURL(localRepositoryFile).href : worldbook.source.url,
+        fallbackRelativePath: buildExploreRepositoryRelativePath(fallbackEntry)
+      });
+      const sourceExt = path
+        .extname(basenameFromSourceUrl(sourceAsset.resolvedUrl || worldbook.source.url || localRepositoryFile))
+        .toLowerCase();
+      const localPath = await saveImportedSourceFile({
+        kind: "worldbook",
+        buffer: sourceAsset.buffer,
+        label: worldbook.name || "worldbook-import",
+        originalName:
+          basenameFromSourceUrl(sourceAsset.resolvedUrl || worldbook.source.url || localRepositoryFile) ||
+          `${worldbook.name || "worldbook-import"}${sourceExt || ".json"}`,
+        mimeType: sourceAsset.contentType ?? "",
+        sourceUrl: worldbook.source.url,
+        fallbackExtension: sourceExt || ".json"
+      });
+      nextWorldbookSources.set(
+        worldbook.id,
+        buildStoredSourceInfo({
+          source: worldbook.source,
+          fallbackName: worldbook.source.name || "本地导入",
+          localPath
+        })
+      );
+      worldbooksUpdated += 1;
+    } catch {
+      worldbooksSkipped += 1;
+    }
+  }
+
+  const updatedSnapshot = await store.update((data) => {
+    for (const character of data.characters ?? []) {
+      if (nextCharacterSources.has(character.id)) {
+        character.source = nextCharacterSources.get(character.id);
+        character.updatedAt = now();
+      }
+    }
+    for (const worldbook of data.worldbooks ?? []) {
+      if (nextWorldbookSources.has(worldbook.id)) {
+        worldbook.source = nextWorldbookSources.get(worldbook.id);
+        worldbook.updatedAt = now();
+      }
+    }
+    for (const worldPack of data.worldPacks ?? []) {
+      const linkedWorldbook = (data.worldbooks ?? []).find(
+        (item) => (worldPack.worldbookIds ?? []).includes(item.id) && item.source?.localPath
+      );
+      if (!linkedWorldbook?.source?.localPath) continue;
+      worldPack.source = buildStoredSourceInfo({
+        source: {
+          ...(worldPack.source ?? {}),
+          localPath: linkedWorldbook.source.localPath
+        },
+        fallbackName: worldPack.source?.name || linkedWorldbook.source.name || "导入世界包"
+      });
+    }
+    return materializeResponseSnapshot(data);
+  });
+
+  return {
+    ok: true,
+    counts: {
+      charactersUpdated,
+      worldbooksUpdated,
+      charactersSkipped,
+      worldbooksSkipped
+    },
+    sample: {
+      characters: updatedSnapshot.characters
+        .filter((item) => item.source?.localPath)
+        .slice(0, 5)
+        .map((item) => ({ id: item.id, name: item.name, localPath: item.source?.localPath })),
+      worldbooks: updatedSnapshot.worldbooks
+        .filter((item) => item.source?.localPath)
+        .slice(0, 5)
+        .map((item) => ({ id: item.id, name: item.name, localPath: item.source?.localPath }))
+    }
+  };
 };
 
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -1393,6 +2671,119 @@ const buildChatCompletionUrls = (baseUrl) => {
   return [...new Set(urls)];
 };
 
+const buildImageGenerationUrls = (baseUrl) => {
+  const normalized = String(baseUrl ?? "").trim().replace(/\/$/, "");
+  if (!normalized) return [];
+
+  const stripKnownPath = normalized
+    .replace(/\/v\d+\/images\/generations$/i, "")
+    .replace(/\/images\/generations$/i, "")
+    .replace(/\/v\d+\/chat\/completions$/i, "")
+    .replace(/\/chat\/completions$/i, "")
+    .replace(/\/models$/i, "");
+
+  const urls = [new URL(`${stripKnownPath}/images/generations`).toString()];
+  if (!/\/v\d+$/i.test(stripKnownPath)) {
+    urls.push(new URL(`${stripKnownPath}/v1/images/generations`).toString());
+  }
+
+  return [...new Set(urls)];
+};
+
+const inlineAssetLinePattern = /^!\[asset:(.*?)\]\((.*?)\)(?:\n|$)/gm;
+const dataUrlPattern = /^data:(image\/[a-z0-9.+-]+);base64,(.+)$/i;
+
+const extractImagePromptText = (content = "") =>
+  String(content ?? "")
+    .replace(inlineAssetLinePattern, "")
+    .trim();
+
+const buildGeneratedImageMessage = (imageUrl, prompt = "", assetName = "生成图片") => {
+  const normalizedUrl = String(imageUrl ?? "").trim();
+  const normalizedPrompt = String(prompt ?? "").trim();
+  if (!normalizedUrl) return normalizedPrompt;
+  return normalizedPrompt
+    ? `![asset:${assetName}](${normalizedUrl})\n${normalizedPrompt}`
+    : `![asset:${assetName}](${normalizedUrl})`;
+};
+
+const buildGeneratedImageName = (prompt = "") => {
+  const firstLine = String(prompt ?? "").trim().split(/\r?\n/, 1)[0]?.trim() ?? "";
+  if (!firstLine) return "生成图片";
+  return firstLine.slice(0, 24) || "生成图片";
+};
+
+const detectImageMimeTypeFromBuffer = (buffer) => {
+  if (!Buffer.isBuffer(buffer) || buffer.length < 12) return "";
+  if (
+    buffer[0] === 0x89 &&
+    buffer[1] === 0x50 &&
+    buffer[2] === 0x4e &&
+    buffer[3] === 0x47
+  ) return "image/png";
+  if (buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff) return "image/jpeg";
+  if (buffer.subarray(0, 4).toString("ascii") === "RIFF" && buffer.subarray(8, 12).toString("ascii") === "WEBP") {
+    return "image/webp";
+  }
+  if (buffer.subarray(0, 6).toString("ascii") === "GIF87a" || buffer.subarray(0, 6).toString("ascii") === "GIF89a") {
+    return "image/gif";
+  }
+  return "";
+};
+
+const decodeInlineDataUrl = (value = "") => {
+  const match = String(value ?? "").trim().match(dataUrlPattern);
+  if (!match) return null;
+  return {
+    mimeType: String(match[1] ?? "").trim().toLowerCase(),
+    buffer: Buffer.from(String(match[2] ?? ""), "base64")
+  };
+};
+
+const pickGeneratedImageCandidate = (payload) => {
+  const candidates = [
+    ...(Array.isArray(payload?.data) ? payload.data : []),
+    ...(Array.isArray(payload?.images) ? payload.images : []),
+    ...(Array.isArray(payload?.output) ? payload.output : [])
+  ];
+
+  for (const candidate of candidates) {
+    if (!candidate || typeof candidate !== "object") continue;
+    const b64 =
+      String(candidate.b64_json ?? candidate.b64 ?? candidate.base64 ?? candidate.image_base64 ?? "").trim();
+    if (b64) {
+      return {
+        kind: "base64",
+        buffer: Buffer.from(b64, "base64"),
+        mimeType: String(candidate.mime_type ?? candidate.mimeType ?? "").trim().toLowerCase(),
+        revisedPrompt: String(candidate.revised_prompt ?? candidate.revisedPrompt ?? "").trim()
+      };
+    }
+
+    const url =
+      String(candidate.url ?? candidate.image_url ?? candidate.imageUrl ?? "").trim();
+    if (url) {
+      return {
+        kind: "url",
+        url,
+        revisedPrompt: String(candidate.revised_prompt ?? candidate.revisedPrompt ?? "").trim()
+      };
+    }
+  }
+
+  const inlineDataUrl = decodeInlineDataUrl(payload?.data?.[0]);
+  if (inlineDataUrl) {
+    return {
+      kind: "base64",
+      buffer: inlineDataUrl.buffer,
+      mimeType: inlineDataUrl.mimeType,
+      revisedPrompt: ""
+    };
+  }
+
+  return null;
+};
+
 const isXcodeProvider = (provider) => {
   try {
     return new URL(String(provider?.baseUrl ?? "")).hostname.endsWith("xcode.best");
@@ -1430,6 +2821,32 @@ const explainProviderError = (provider, message) => {
   }
   return text;
 };
+
+const explainModelEndpointMismatch = ({ message, target }) => {
+  const text = String(message ?? "").trim();
+  if (!text) return "";
+  if (/only supported on .*images\/(?:generations|edits)/i.test(text)) {
+    return target === "chat"
+      ? "当前预设模型仅支持文生图。请点击预设旁的图片按钮开启文生图，或切换到可聊天的模型。"
+      : "";
+  }
+  if (/only supported on .*chat\/completions/i.test(text)) {
+    return target === "image"
+      ? "当前预设模型不支持文生图。请关闭图片按钮，或切换到支持文生图的模型。"
+      : "";
+  }
+  return "";
+};
+
+const isRetryableImageProviderError = (message) => {
+  const text = String(message ?? "").trim();
+  if (!text) return false;
+  return /^openai_error$/i.test(text);
+};
+
+const imageGenerationRequestTimeoutMs = 180_000;
+const imageGenerationDownloadTimeoutMs = 45_000;
+const imageGenerationMaxAttempts = 3;
 
 const normalizeUsage = (payload, messages, content) => {
   const promptTokens = Number(payload?.usage?.prompt_tokens ?? estimateTokens(messages.map((message) => message.content).join("\n")));
@@ -1476,7 +2893,7 @@ const callOpenAICompatible = async ({ provider, preset, messages }) => {
 
   for (const model of candidateModels) {
     for (const url of buildChatCompletionUrls(normalizedProvider.baseUrl)) {
-      for (let attempt = 0; attempt < 2; attempt += 1) {
+      for (let attempt = 0; attempt < imageGenerationMaxAttempts; attempt += 1) {
         let response;
         try {
           response = await fetchWithTimeout(url, {
@@ -1510,7 +2927,18 @@ const callOpenAICompatible = async ({ provider, preset, messages }) => {
             payload?.error?.message ||
             payload?.message ||
             `${response.status}`;
+          const endpointMismatchMessage = explainModelEndpointMismatch({
+            message: rawMessage,
+            target: "chat"
+          });
+          if (endpointMismatchMessage) {
+            throw new Error(endpointMismatchMessage);
+          }
           lastError = `${new URL(url).pathname} 返回 ${rawMessage}`;
+          if (isRetryableImageProviderError(rawMessage) && attempt < 2) {
+            await wait(450 * (attempt + 1));
+            continue;
+          }
           if ((response.status === 502 || response.status === 503 || response.status === 504) && attempt < 1) {
             await wait(350 * (attempt + 1));
             continue;
@@ -1526,6 +2954,7 @@ const callOpenAICompatible = async ({ provider, preset, messages }) => {
         const content = parsed.content;
         if (content) {
           return {
+            model,
             content,
             usage: parsed.usage ?? normalizeUsage(payload, messages, content)
           };
@@ -1533,6 +2962,159 @@ const callOpenAICompatible = async ({ provider, preset, messages }) => {
 
         lastError = `${new URL(url).pathname} 没有返回文本内容`;
         break;
+      }
+    }
+  }
+
+  throw new Error(explainProviderError(normalizedProvider, lastError));
+};
+
+const callOpenAIImageGeneration = async ({ provider, preset, prompt }) => {
+  const normalizedProvider = normalizeProvider(provider);
+  if (!normalizedProvider?.baseUrl || !normalizedProvider?.apiKey) {
+    return null;
+  }
+
+  const candidateModels = [];
+  if (preset?.model?.trim()) {
+    candidateModels.push(preset.model.trim());
+  }
+
+  if (candidateModels.length === 0) {
+    try {
+      const providerModels = await listProviderModels(normalizedProvider);
+      if (providerModels[0]?.id) {
+        candidateModels.push(providerModels[0].id);
+      }
+    } catch {
+      // Fall through to the empty-model guard.
+    }
+  }
+
+  if (candidateModels.length === 0) {
+    throw new Error("没有可用模型，请先在渠道中导入模型。");
+  }
+
+  const headers = buildProviderHeaders(normalizedProvider);
+  const requestGroup = normalizeProviderRequestGroup(normalizedProvider);
+  let lastError = "生图接口没有返回可用图片。";
+
+  for (const model of candidateModels) {
+    for (const url of buildImageGenerationUrls(normalizedProvider.baseUrl)) {
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        let response;
+        try {
+          response = await fetchWithTimeout(url, {
+            method: "POST",
+            headers,
+            body: JSON.stringify({
+              model,
+              prompt,
+              n: 1,
+              size: "1024x1024",
+              ...(requestGroup ? { group: requestGroup } : {})
+            })
+          }, imageGenerationRequestTimeoutMs);
+        } catch {
+          lastError = `无法连接到 ${new URL(url).origin}，或者模型服务响应超时`;
+          if (attempt < imageGenerationMaxAttempts - 1) {
+            await wait(900 * (attempt + 1));
+            continue;
+          }
+          break;
+        }
+
+        const responseContentType = normalizeMimeType(response.headers.get("content-type") ?? "");
+        if (!response.ok) {
+          const payload = responseContentType.includes("application/json") ? await parseMaybeJson(response) : null;
+          const rawMessage =
+            payload?.error?.message ||
+            payload?.message ||
+            `${response.status}`;
+          const endpointMismatchMessage = explainModelEndpointMismatch({
+            message: rawMessage,
+            target: "image"
+          });
+          if (endpointMismatchMessage) {
+            throw new Error(endpointMismatchMessage);
+          }
+          lastError = `${new URL(url).pathname} 返回 ${rawMessage}`;
+          if (isRetryableImageProviderError(rawMessage) && attempt < imageGenerationMaxAttempts - 1) {
+            await wait(900 * (attempt + 1));
+            continue;
+          }
+          if (
+            (response.status === 502 || response.status === 503 || response.status === 504) &&
+            attempt < imageGenerationMaxAttempts - 1
+          ) {
+            await wait(900 * (attempt + 1));
+            continue;
+          }
+          break;
+        }
+
+        if (responseContentType.startsWith("image/")) {
+          const buffer = Buffer.from(await response.arrayBuffer());
+          if (buffer.length === 0) {
+            lastError = `${new URL(url).pathname} 返回了空图片`;
+            break;
+          }
+          return {
+            model,
+            buffer,
+            mimeType: responseContentType,
+            revisedPrompt: "",
+            usage: undefined
+          };
+        }
+
+        const payload = await parseMaybeJson(response);
+        if (!payload || typeof payload !== "object") {
+          lastError = `${new URL(url).pathname} 返回了非 JSON 响应`;
+          break;
+        }
+
+        const imageCandidate = pickGeneratedImageCandidate(payload);
+        if (!imageCandidate) {
+          lastError = `${new URL(url).pathname} 没有返回图片数据`;
+          break;
+        }
+
+        if (imageCandidate.kind === "base64") {
+          if (!imageCandidate.buffer?.length) {
+            lastError = `${new URL(url).pathname} 返回了空图片`;
+            break;
+          }
+          return {
+            model,
+            buffer: imageCandidate.buffer,
+            mimeType: imageCandidate.mimeType || detectImageMimeTypeFromBuffer(imageCandidate.buffer) || "image/png",
+            revisedPrompt: imageCandidate.revisedPrompt,
+            usage: undefined
+          };
+        }
+
+        if (imageCandidate.kind === "url") {
+          const remoteResponse = await fetchWithTimeout(imageCandidate.url, {
+            method: "GET"
+          }, imageGenerationDownloadTimeoutMs);
+          if (!remoteResponse.ok) {
+            lastError = `远程图片下载失败：${remoteResponse.status}`;
+            break;
+          }
+          const buffer = Buffer.from(await remoteResponse.arrayBuffer());
+          const mimeType =
+            normalizeMimeType(remoteResponse.headers.get("content-type") ?? "") ||
+            detectImageMimeTypeFromBuffer(buffer) ||
+            "image/png";
+          return {
+            model,
+            buffer,
+            mimeType,
+            revisedPrompt: imageCandidate.revisedPrompt,
+            usage: undefined
+          };
+        }
       }
     }
   }
@@ -1608,14 +3190,331 @@ const callUtilityModel = async ({ provider, preset, messages, maxTokens }) => {
   return String(reply?.content ?? "").trim();
 };
 
+const hasLocalizedChineseText = (value) => {
+  const text = String(value ?? "").trim();
+  if (!text || !cjkPattern.test(text)) return false;
+  return !/^这是(?:来自|一个可导入)/.test(text);
+};
+
+const responseFormatInstructions = {
+  jsonObject: [
+    "只允许返回单个 JSON 对象。",
+    "不要返回 Markdown 代码块。",
+    "不要返回解释、前言、后记、备注。",
+    "不要输出 JSON 之外的任何字符。"
+  ],
+  jsonArray: [
+    "只允许返回单个 JSON 数组。",
+    "不要返回 Markdown 代码块。",
+    "不要返回解释、前言、后记、备注。",
+    "不要输出 JSON 之外的任何字符。"
+  ]
+};
+
+const normalizeTranslationLine = (value = "") =>
+  String(value ?? "")
+    .normalize("NFKC")
+    .replace(/^[#>*\-\d.\s"'“”‘’`]+/, "")
+    .replace(/\s+/g, " ")
+    .trim();
+
+const normalizeEnglishHeading = (value = "") => {
+  const text = String(value ?? "")
+    .replace(/\{\{[^}]+\}\}/g, " {{slot}} ")
+    .replace(/[*_~`()[\]]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!text || cjkPattern.test(text) || /^<\/?[^>]+>$/.test(text)) return "";
+  const letters = (text.match(/[A-Za-z]/g) ?? []).length;
+  if (letters < 4) return "";
+  return text.toLowerCase().replace(/[^a-z{}]+/g, " ").replace(/\s+/g, " ").trim();
+};
+
+const collectEnglishHeadings = (value = "") => {
+  const headings = new Set();
+  for (const line of String(value ?? "").split(/\r?\n/)) {
+    const normalized = normalizeTranslationLine(line);
+    if (!normalized) continue;
+    const candidate = normalized.includes(":") ? normalized.slice(0, normalized.indexOf(":")) : normalized;
+    const heading = normalizeEnglishHeading(candidate);
+    if (heading) {
+      headings.add(heading);
+    }
+  }
+  return headings;
+};
+
+const collectEnglishHeavyLines = (value = "") => {
+  const lines = new Set();
+  for (const line of String(value ?? "").split(/\r?\n/)) {
+    const normalized = normalizeTranslationLine(line);
+    if (!normalized || cjkPattern.test(normalized) || /^<\/?[^>]+>$/.test(normalized)) continue;
+    const letters = (normalized.match(/[A-Za-z]/g) ?? []).length;
+    if (letters < 8) continue;
+    lines.add(normalized.toLowerCase());
+  }
+  return lines;
+};
+
+const getTranslationResidue = (original, translated) => {
+  const originalHeadings = collectEnglishHeadings(original);
+  const translatedHeadings = collectEnglishHeadings(translated);
+  const repeatedHeadings = [...translatedHeadings].filter((heading) => originalHeadings.has(heading));
+
+  const originalLines = collectEnglishHeavyLines(original);
+  const translatedLines = collectEnglishHeavyLines(translated);
+  const repeatedLines = [...translatedLines].filter((line) => originalLines.has(line));
+
+  return {
+    repeatedHeadings,
+    repeatedLines
+  };
+};
+
+const isTranslationFieldUsable = (original, translated) => {
+  if (!hasLocalizedChineseText(translated)) {
+    return false;
+  }
+  const residue = getTranslationResidue(original, translated);
+  return residue.repeatedHeadings.length < 3 && residue.repeatedLines.length < 2;
+};
+
+const reviewTranslationPayload = (entries = [], payload = {}) => {
+  const fields = {};
+  const rejectedKeys = [];
+  let translatedCount = 0;
+
+  for (const [key, original] of entries) {
+    const candidate = String(payload?.[key] ?? "").trim();
+    if (candidate && isTranslationFieldUsable(original, candidate)) {
+      fields[key] = candidate;
+      translatedCount += 1;
+      continue;
+    }
+    fields[key] = original;
+    rejectedKeys.push(key);
+  }
+
+  return {
+    fields,
+    translatedCount,
+    rejectedKeys
+  };
+};
+
+const buildStructuredTask = ({
+  goal,
+  outputShape = [],
+  hardRules = [],
+  context = [],
+  input
+}) =>
+  [
+    goal,
+    ...responseFormatInstructions.jsonObject,
+    ...outputShape,
+    ...hardRules,
+    ...context.filter(Boolean),
+    "输入 JSON：",
+    JSON.stringify(input, null, 2)
+  ].join("\n\n");
+
+const parseStrictJsonObject = (value) => {
+  const payload = parseJsonObject(value);
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+    return null;
+  }
+  return payload;
+};
+
+const runStructuredJsonTask = async ({
+  data,
+  provider,
+  preset,
+  buildTask,
+  validatePayload,
+  maxTokens,
+  errorMessage
+}) => {
+  let invalidJson = false;
+  let retryReason = "";
+  let result = null;
+
+  try {
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const text = await callUtilityModel({
+        provider,
+        preset,
+        messages: [{
+          role: "user",
+          content: buildTask({ invalidJson, retryReason, attempt })
+        }],
+        maxTokens
+      });
+      const payload = parseStrictJsonObject(text);
+      if (!payload) {
+        invalidJson = true;
+        retryReason = "上一次没有返回合法 JSON。";
+        continue;
+      }
+      invalidJson = false;
+      const validated = validatePayload(payload);
+      if (!validated) {
+        retryReason = "上一次返回的字段不符合要求。";
+        continue;
+      }
+      result = validated;
+      break;
+    }
+    if (provider?.id) {
+      updateProviderStatusInData(data, provider.id, {
+        state: "ok",
+        message: "运行正常",
+        checkedAt: now()
+      });
+    }
+  } catch (error) {
+    if (provider?.id) {
+      updateProviderStatusInData(data, provider.id, {
+        state: "error",
+        message: error?.message ?? errorMessage,
+        checkedAt: now()
+      });
+    }
+    throw error;
+  }
+
+  if (!result) {
+    throw new Error(errorMessage);
+  }
+
+  return result;
+};
+
+const buildTranslationTask = (entries = [], instructions = [], rejectedKeys = [], invalidJson = false) =>
+  [
+    "请把下面内容翻译成自然中文。",
+    ...responseFormatInstructions.jsonObject,
+    "返回 JSON 对象，键名必须与输入完全一致。",
+    "保留 Markdown 结构、列表、换行、代码块和角色设定格式。",
+    "所有自然语言标题、字段名、段落、列表项都必须译成中文。",
+    "像 Why {{user}} Matters、How They Show Care、Possessiveness、Example Relationship Moment、Reproduction vs. Human Sexuality 这类英文标题也必须翻成中文。",
+    "仅保留 {{user}}、{{char}}、代码、专有名词、标签枚举值或确实不该翻译的标记。",
+    "不要添加解释，不要扩写，不要总结。",
+    ...(invalidJson ? ["上一次没有返回合法 JSON，这一次必须严格只输出单个 JSON 对象。"] : []),
+    ...(rejectedKeys.length > 0 ? [`上一次这些字段仍残留未翻译英文，请全部改成中文：${rejectedKeys.join("、")}`] : []),
+    ...instructions,
+    "输入字段：",
+    ...entries.map(([key, value]) => `${key}:\n${value}`)
+  ].join("\n\n");
+
+const translateTextBlock = async (data, fields = {}, instructions = []) => {
+  const preset = getActivePreset(data);
+  const provider = resolvePresetProvider(data, preset);
+  const normalizedProvider = provider ? normalizeProvider(provider) : null;
+  if (!preset || !normalizedProvider || normalizedProvider.enabled === false) {
+    return fields;
+  }
+
+  const entries = Object.entries(fields)
+    .map(([key, value]) => [key, String(value ?? "").trim()])
+    .filter(([, value]) => value);
+  if (entries.length === 0) {
+    return fields;
+  }
+  let review = { fields, translatedCount: 0, rejectedKeys: entries.map(([key]) => key) };
+  let invalidJson = false;
+
+  try {
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const translatedText = await callUtilityModel({
+        provider: normalizedProvider,
+        preset,
+        messages: [{
+          role: "user",
+          content: buildTranslationTask(entries, instructions, review.rejectedKeys, invalidJson)
+        }],
+        maxTokens: 1600
+      });
+      const payload = parseJsonObject(translatedText);
+      if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+        invalidJson = true;
+        continue;
+      }
+      invalidJson = false;
+      review = reviewTranslationPayload(entries, payload);
+      if (review.rejectedKeys.length === 0) {
+        break;
+      }
+    }
+    if (provider?.id) {
+      updateProviderStatusInData(data, provider.id, {
+        state: "ok",
+        message: "运行正常",
+        checkedAt: now()
+      });
+    }
+  } catch (error) {
+    if (provider?.id) {
+      updateProviderStatusInData(data, provider.id, {
+        state: "error",
+        message: error?.message ?? "翻译调用失败",
+        checkedAt: now()
+      });
+    }
+    throw error;
+  }
+
+  if (review.translatedCount === 0) {
+    throw new Error("模型没有返回可用的完整中文翻译，请重试或更换模型。");
+  }
+
+  return review.fields;
+};
+
+const maybeTranslateCharacterFields = async (data, character) => {
+  const translated = await translateTextBlock(data, {
+    name: character.name,
+    subtitle: character.subtitle,
+    description: character.description,
+    personality: character.personality,
+    scenario: character.scenario,
+    promptPrefix: character.promptPrefix,
+    promptNotes: character.promptNotes,
+    promptSuffix: character.promptSuffix,
+    firstMessage: character.firstMessage
+  }, [
+    "name 保持角色名风格自然，不要加括号注释。",
+    "subtitle 如果原文是宣传语或副标题，保持简短。",
+    "firstMessage 保持对话语气。"
+  ]);
+
+  return {
+    ...character,
+    name: translated.name ?? character.name,
+    subtitle: translated.subtitle ?? character.subtitle,
+    description: translated.description ?? character.description,
+    personality: translated.personality ?? character.personality,
+    scenario: translated.scenario ?? character.scenario,
+    promptPrefix: translated.promptPrefix ?? character.promptPrefix,
+    promptNotes: translated.promptNotes ?? character.promptNotes,
+    promptSuffix: translated.promptSuffix ?? character.promptSuffix,
+    firstMessage: translated.firstMessage ?? character.firstMessage
+  };
+};
+
 const normalizeSummaryPayload = (payload, fallbackMessageId) => {
   const short = String(payload?.short ?? "").trim();
   const long = String(payload?.long ?? "").trim();
+  const sourceUpToMessageId = String(payload?.sourceUpToMessageId ?? fallbackMessageId ?? "").trim();
+  if (!short || !long || !sourceUpToMessageId) {
+    return null;
+  }
   return {
     short,
     long,
     updatedAt: now(),
-    sourceUpToMessageId: String(payload?.sourceUpToMessageId ?? fallbackMessageId ?? "").trim()
+    sourceUpToMessageId
   };
 };
 
@@ -1679,87 +3578,206 @@ const shouldRefreshSummary = (conversation, promptContext) => {
 };
 
 const buildSummaryMessages = (conversation, character, worldPack) => {
+  const lastMessageId = (conversation.messages ?? [])[Math.max((conversation.messages ?? []).length - 1, 0)]?.id ?? "";
   const transcript = (conversation.messages ?? [])
     .slice(-36)
-    .map((message) => `${message.role.toUpperCase()}: ${sanitizeMessageForPrompt(message.content)}`)
-    .join("\n");
-  const task = [
-    "请把下面的角色扮演/世界聊天压缩成结构化摘要。",
-    "必须返回 JSON，对象字段为 short、long、sourceUpToMessageId。",
-    "short：1-2 句短摘要。",
-    "long：使用以下固定结构：当前剧情进展、已确认人物关系、已确认事实/设定、用户偏好/限制、未完成目标/悬念。",
-    "sourceUpToMessageId：直接原样返回我提供的 lastMessageId。",
-    character?.name && `角色：${character.name}`,
-    worldPack?.name && `世界：${worldPack.name}`,
-    `lastMessageId: ${(conversation.messages ?? [])[Math.max((conversation.messages ?? []).length - 1, 0)]?.id ?? ""}`,
-    "聊天记录：",
-    transcript
-  ].filter(Boolean).join("\n\n");
+    .map((message) => ({
+      role: message.role,
+      id: message.id,
+      content: sanitizeMessageForPrompt(message.content)
+    }));
+  const task = buildStructuredTask({
+    goal: "请把下面的角色扮演/世界聊天压缩成结构化摘要。",
+    outputShape: [
+      "返回字段：short、long、sourceUpToMessageId。",
+      "short：1-2 句短摘要。",
+      "long：必须使用以下固定结构并完整输出这些小标题：当前剧情进展、已确认人物关系、已确认事实/设定、用户偏好/限制、未完成目标/悬念。",
+      "sourceUpToMessageId：必须原样返回我给出的 lastMessageId。"
+    ],
+    hardRules: [
+      "摘要内容使用自然中文。",
+      "不要编造记录里不存在的信息。",
+      "不要遗漏关键关系、限制和进行中的目标。"
+    ],
+    context: [
+      character?.name ? `角色：${character.name}` : "",
+      worldPack?.name ? `世界：${worldPack.name}` : ""
+    ],
+    input: {
+      lastMessageId,
+      messages: transcript
+    }
+  });
   return [{ role: "user", content: task }];
 };
 
 const buildMemoryExtractionMessages = (conversation, character, worldPack) => {
   const transcriptMessages = (conversation.messages ?? []).slice(-10);
-  const transcript = transcriptMessages
-    .map((message) => `${message.role.toUpperCase()}[${message.id}]: ${sanitizeMessageForPrompt(message.content)}`)
-    .join("\n");
-  const task = [
-    "请从下面聊天中提取适合长期保留的稳定记忆。",
-    "必须返回 JSON，对象字段为 items，items 为数组。",
-    "每个 item 字段：scope、type、content、confidence、sourceMessageIds。",
-    "scope 只允许 conversation 或 global。",
-    "type 只允许 user_profile、relationship、goal、world_state、preference、constraint。",
-    "只保留稳定且长期有用的信息，不要提取短期寒暄。",
-    "没有合适记忆时返回 {\"items\":[]}。",
-    character?.name && `角色：${character.name}`,
-    worldPack?.name && `世界：${worldPack.name}`,
-    "最近聊天：",
-    transcript
-  ].filter(Boolean).join("\n\n");
+  const transcript = transcriptMessages.map((message) => ({
+    role: message.role,
+    id: message.id,
+    content: sanitizeMessageForPrompt(message.content)
+  }));
+  const task = buildStructuredTask({
+    goal: "请从下面聊天中提取适合长期保留的稳定记忆。",
+    outputShape: [
+      "返回字段：items。",
+      "items：数组。",
+      "每个 item 字段：scope、type、content、confidence、sourceMessageIds。"
+    ],
+    hardRules: [
+      "scope 只允许 conversation 或 global。",
+      "type 只允许 user_profile、relationship、goal、world_state、preference、constraint。",
+      "content 必须简洁、稳定、可复用。",
+      "confidence 必须是 0 到 1 之间的小数。",
+      "sourceMessageIds 必须是输入里出现过的消息 id 数组。",
+      "只保留稳定且长期有用的信息，不要提取短期寒暄。",
+      "没有合适记忆时返回 {\"items\":[]}。"
+    ],
+    context: [
+      character?.name ? `角色：${character.name}` : "",
+      worldPack?.name ? `世界：${worldPack.name}` : ""
+    ],
+    input: {
+      messages: transcript
+    }
+  });
   return {
     messages: [{ role: "user", content: task }],
     recentMessageIds: transcriptMessages.map((message) => message.id)
   };
 };
 
+const buildAutoTagTask = (character, allowedTags = [], invalidJson = false, retryReason = "") =>
+  buildStructuredTask({
+    goal: "请根据角色信息选择最合适的标签。",
+    outputShape: [
+      "返回字段：tags。",
+      "tags：字符串数组，按重要性排序。"
+    ],
+    hardRules: [
+      "只能从 allowedTags 中选择，不允许创造新标签。",
+      "最多返回 6 个标签。",
+      "不要返回“原创”或“原创内容”。",
+      "优先选择角色题材、物种、关系、风格、作品来源等高信息量标签。",
+      "如果信息不足，返回尽可能少但准确的标签。"
+    ],
+    context: [
+      invalidJson ? "上一次没有返回合法 JSON，这一次必须严格只输出单个 JSON 对象。" : "",
+      retryReason || ""
+    ],
+    input: {
+      allowedTags,
+      character: {
+        name: character.name,
+        subtitle: character.subtitle,
+        description: character.description,
+        personality: character.personality,
+        scenario: character.scenario,
+        firstMessage: character.firstMessage,
+        existingTags: Array.isArray(character.tags) ? character.tags : []
+      }
+    }
+  });
+
+const normalizeAutoTagPayload = (payload, allowedTags = []) => {
+  const allowed = new Set(allowedTags);
+  const tags = normalizeTags(Array.isArray(payload?.tags) ? payload.tags : []).filter((tag) => allowed.has(tag)).slice(0, 6);
+  return tags.length > 0 ? tags : null;
+};
+
+const maybeAutoTagCharacter = async (data, character) => {
+  const preset = getActivePreset(data);
+  const provider = resolvePresetProvider(data, preset);
+  const normalizedProvider = provider ? normalizeProvider(provider) : null;
+  if (!preset || !normalizedProvider || normalizedProvider.enabled === false) {
+    return suggestCharacterTags(character).slice(0, 6);
+  }
+
+  const allowedTags = normalizeTagLibrary([
+    ...getCanonicalTagList(),
+    ...(Array.isArray(data.tagLibrary) ? data.tagLibrary : [])
+  ]).filter((tag) => tag !== "原创" && tag !== "原创内容");
+
+  const modelTags = await runStructuredJsonTask({
+    data,
+    provider: normalizedProvider,
+    preset,
+    maxTokens: 360,
+    errorMessage: "模型没有返回有效标签，请重试或更换模型。",
+    buildTask: ({ invalidJson, retryReason }) => buildAutoTagTask(character, allowedTags, invalidJson, retryReason),
+    validatePayload: (payload) => normalizeAutoTagPayload(payload, allowedTags)
+  });
+
+  return modelTags;
+};
+
 const refreshConversationContextState = async ({ data, conversation, character, provider, preset, promptContext }) => {
   const worldPack = data.worldPacks?.find((item) => item.id === conversation.worldPackId);
   const normalizedConversation = normalizeConversationState(conversation);
+  const utilityModelSupported = normalizedConversation.imageGenerationEnabled !== true;
 
-  if (provider && preset && shouldRefreshSummary(normalizedConversation, promptContext)) {
+  if (provider && preset && utilityModelSupported && shouldRefreshSummary(normalizedConversation, promptContext)) {
     try {
-      const summaryText = await callUtilityModel({
+      const nextSummary = await runStructuredJsonTask({
+        data,
         provider,
         preset,
-        messages: buildSummaryMessages(normalizedConversation, character, worldPack),
-        maxTokens: 900
+        maxTokens: 900,
+        errorMessage: "摘要生成失败",
+        buildTask: ({ invalidJson, retryReason }) =>
+          [
+            invalidJson ? "上一次没有返回合法 JSON，这一次必须严格只输出单个 JSON 对象。" : "",
+            retryReason || "",
+            buildSummaryMessages(normalizedConversation, character, worldPack)[0].content
+          ].filter(Boolean).join("\n\n"),
+        validatePayload: (payload) =>
+          normalizeSummaryPayload(
+            payload,
+            normalizedConversation.messages[normalizedConversation.messages.length - 1]?.id ?? ""
+          )
       });
-      const summaryPayload = parseJsonObject(summaryText);
-      const nextSummary = normalizeSummaryPayload(
-        summaryPayload,
-        normalizedConversation.messages[normalizedConversation.messages.length - 1]?.id ?? ""
-      );
-      if (nextSummary.long) {
+      if (nextSummary?.long) {
         normalizedConversation.summary = nextSummary;
       }
     } catch (error) {
+      if (provider?.id) {
+        updateProviderStatusInData(data, provider.id, {
+          state: "error",
+          message: error?.message ?? "摘要生成失败",
+          checkedAt: now()
+        });
+      }
       console.warn("Summary refresh skipped:", error?.message ?? error);
     }
   }
 
-  if (provider && preset && normalizedConversation.contextSettings.enableMemory) {
+  if (provider && preset && utilityModelSupported && normalizedConversation.contextSettings.enableMemory) {
     try {
       const memoryTask = buildMemoryExtractionMessages(normalizedConversation, character, worldPack);
-      const memoryText = await callUtilityModel({
+      const extractedItems = await runStructuredJsonTask({
+        data,
         provider,
         preset,
-        messages: memoryTask.messages,
-        maxTokens: 700
+        maxTokens: 700,
+        errorMessage: "记忆提取失败",
+        buildTask: ({ invalidJson, retryReason }) =>
+          [
+            invalidJson ? "上一次没有返回合法 JSON，这一次必须严格只输出单个 JSON 对象。" : "",
+            retryReason || "",
+            memoryTask.messages[0].content
+          ].filter(Boolean).join("\n\n"),
+        validatePayload: (payload) => normalizeMemoryExtractionPayload(payload, memoryTask.recentMessageIds)
       });
-      const memoryPayload = parseJsonObject(memoryText);
-      const extractedItems = normalizeMemoryExtractionPayload(memoryPayload, memoryTask.recentMessageIds);
       normalizedConversation.memoryItems = mergeMemoryItems(normalizedConversation.memoryItems ?? [], extractedItems);
     } catch (error) {
+      if (provider?.id) {
+        updateProviderStatusInData(data, provider.id, {
+          state: "error",
+          message: error?.message ?? "记忆提取失败",
+          checkedAt: now()
+        });
+      }
       console.warn("Memory extraction skipped:", error?.message ?? error);
     }
   }
@@ -1793,13 +3811,6 @@ const generateAssistantReply = async ({ data, conversation, character }) => {
       usage: undefined
     };
   }
-  if (!preset.model?.trim()) {
-    return {
-      content: `模型配置不可用：预设「${preset.name}」没有填写模型标识。`,
-      usage: undefined
-    };
-  }
-
   try {
     normalizedConversation = await refreshConversationContextState({
       data,
@@ -1810,8 +3821,44 @@ const generateAssistantReply = async ({ data, conversation, character }) => {
       promptContext: prompt
     });
     prompt = buildPromptContext(data, character, normalizedConversation);
-    const reply = await callOpenAICompatible({ provider, preset, messages: prompt.messages });
+    const latestUserPrompt = extractImagePromptText(
+      normalizedConversation.messages?.[normalizedConversation.messages.length - 1]?.content ?? ""
+    );
+    const shouldUseImageGeneration = normalizedConversation.imageGenerationEnabled === true;
+    const reply = shouldUseImageGeneration
+      ? await (async () => {
+          if (!latestUserPrompt) {
+            throw new Error("已开启文生图，但这条消息没有可用的文字提示词。当前仅支持文生图，不支持只上传图片。");
+          }
+          const imageReply = await callOpenAIImageGeneration({
+            provider,
+            preset,
+            prompt: latestUserPrompt
+          });
+          const imageUrl = await saveBufferToUploads(
+            imageReply.buffer,
+            imageReply.mimeType || detectImageMimeTypeFromBuffer(imageReply.buffer) || "image/png",
+            "generated-image"
+          );
+          return {
+            model: imageReply.model,
+            content: buildGeneratedImageMessage(
+              imageUrl,
+              String(imageReply.revisedPrompt ?? "").trim(),
+              buildGeneratedImageName(latestUserPrompt)
+            ),
+            usage: imageReply.usage
+          };
+        })()
+      : await callOpenAICompatible({ provider, preset, messages: prompt.messages });
     if (reply) {
+      if (provider?.id) {
+        updateProviderStatusInData(data, provider.id, {
+          state: "ok",
+          message: "运行正常",
+          checkedAt: now()
+        });
+      }
       return {
         ...reply,
         conversation: normalizedConversation,
@@ -1820,6 +3867,13 @@ const generateAssistantReply = async ({ data, conversation, character }) => {
     }
   } catch (error) {
     console.error("Model call failed:", error);
+    if (provider?.id) {
+      updateProviderStatusInData(data, provider.id, {
+        state: "error",
+        message: error?.message ?? "聊天调用失败",
+        checkedAt: now()
+      });
+    }
     return {
       content: `模型服务暂时不可用：${error?.message ?? "连接失败"}。这次消息没有成功发送到模型，请稍后重试，或去“预设”页检查渠道、模型和连通性。`,
       usage: undefined,
@@ -1841,7 +3895,7 @@ app.get("/api/health", (_request, response) => {
 });
 
 app.get("/api/bootstrap", (_request, response) => {
-  const data = store.snapshot();
+  const data = materializeResponseSnapshot(store.snapshot());
   response.json({
     ...data,
     providers: data.providers.map(publicProvider),
@@ -1856,6 +3910,31 @@ app.get("/api/export", (_request, response) => {
     ...data,
     exportedAt: now()
   });
+});
+
+app.post("/api/backup/export", async (request, response) => {
+  try {
+    const selection = normalizeBackupSelection(request.body?.selection);
+    const snapshot = store.snapshot();
+    const archiveBuffer = await buildBackupArchive({
+      snapshot,
+      selection,
+      providerSecrets: selection.secrets ? store.providerSecrets : {}
+    });
+    const stamp = now().replace(/[:.]/g, "-");
+    const fileName = `lumentale-backup-${stamp}.zip`;
+    const filePath = path.join(backupDir, fileName);
+    await fs.mkdir(backupDir, { recursive: true });
+    await fs.writeFile(filePath, archiveBuffer);
+    response.json({
+      ok: true,
+      fileName,
+      filePath,
+      selection
+    });
+  } catch (error) {
+    response.status(400).json({ error: error.message ?? "备份导出失败。" });
+  }
 });
 
 app.get("/api/system/status", (_request, response) => {
@@ -1891,7 +3970,7 @@ app.get("/api/system/status", (_request, response) => {
 });
 
 app.get("/api/characters", (_request, response) => {
-  response.json(store.snapshot().characters);
+  response.json(store.snapshot().characters.map(materializeResponseCharacter));
 });
 
 app.post("/api/characters", async (request, response) => {
@@ -1919,7 +3998,7 @@ app.post("/api/characters", async (request, response) => {
     mergeTagLibrary(data, character.tags);
     return character;
   });
-  response.status(201).json(created);
+  response.status(201).json(materializeResponseCharacter(created));
 });
 
 app.put("/api/characters/:id", async (request, response) => {
@@ -1944,43 +4023,55 @@ app.put("/api/characters/:id", async (request, response) => {
     response.status(404).json({ error: "Character not found." });
     return;
   }
-  response.json(updated);
+  response.json(materializeResponseCharacter(updated));
 });
 
 app.post("/api/characters/:id/auto-tags", async (request, response) => {
-    const updated = await store.update((data) => {
-      const character = data.characters.find((item) => item.id === request.params.id);
-      if (!character) return null;
-      character.tags = suggestCharacterTags(character).slice(0, 6);
-      character.updatedAt = now();
-      mergeTagLibrary(data, character.tags);
-      return character;
-    });
-
-  if (!updated) {
-    response.status(404).json({ error: "Character not found." });
-    return;
-  }
-  response.json(updated);
-});
-
-app.post("/api/characters/:id/translate", async (request, response) => {
-  const snapshot = store.snapshot();
-  const character = snapshot.characters.find((item) => item.id === request.params.id);
+  const data = store.data;
+  const character = data.characters.find((item) => item.id === request.params.id);
   if (!character) {
     response.status(404).json({ error: "Character not found." });
     return;
   }
 
-  const translated = await maybeTranslateCharacterFields(snapshot, character);
-  const updated = await store.update((data) => {
-    const target = data.characters.find((item) => item.id === request.params.id);
+  const nextTags = await maybeAutoTagCharacter(data, character);
+  const updated = await store.update((draft) => {
+    const target = draft.characters.find((item) => item.id === request.params.id);
     if (!target) return null;
-    Object.assign(target, translated, { id: target.id, updatedAt: now() });
+    target.tags = nextTags;
+    target.updatedAt = now();
+    mergeTagLibrary(draft, target.tags);
     return target;
   });
 
-  response.json(updated);
+  if (!updated) {
+    response.status(404).json({ error: "Character not found." });
+    return;
+  }
+  response.json(materializeResponseCharacter(updated));
+});
+
+app.post("/api/characters/:id/translate", async (request, response) => {
+  const data = store.data;
+  const character = data.characters.find((item) => item.id === request.params.id);
+  if (!character) {
+    response.status(404).json({ error: "Character not found." });
+    return;
+  }
+
+  try {
+    const translated = await maybeTranslateCharacterFields(data, character);
+    const updated = await store.update((draft) => {
+      const target = draft.characters.find((item) => item.id === request.params.id);
+      if (!target) return null;
+      Object.assign(target, translated, { id: target.id, updatedAt: now() });
+      return target;
+    });
+    response.json(materializeResponseCharacter(updated));
+  } catch (error) {
+    await store.save();
+    response.status(400).json({ error: error.message ?? "角色翻译失败。" });
+  }
 });
 
 app.get("/api/characters/:id/export", (request, response) => {
@@ -2023,27 +4114,35 @@ app.post(
       return;
     }
 
-    const shouldTranslate = String(request.body.translate ?? "false") === "true";
     const isPng = isPngUpload(request.file);
-    const payload = isPng
-      ? parsePngCharacterCard(request.file.buffer)
-      : readUploadedJson(request.file, "file");
+    const payload = readUploadedStructuredPayload(request.file, "file");
 
     let character = normalizeCharacter(payload);
-    if (shouldTranslate) {
-      character = await maybeTranslateCharacterFields(store.snapshot(), character);
-    }
-    const importedSource = normalizeImportedCharacterSource({
-      name: request.body.sourceName,
-      url: request.body.sourceUrl,
-      license: request.body.sourceLicense
+    const importedSource = mergeSourceInfo(
+      normalizeImportedCharacterSource({
+        name: request.body.sourceName,
+        url: request.body.sourceUrl,
+        license: request.body.sourceLicense
+      }),
+      payload?.source
+    );
+    const localPath = await saveImportedSourceFile({
+      kind: "character",
+      buffer: request.file.buffer,
+      label: character.name || request.file.originalname || "character-import",
+      originalName: request.file.originalname ?? "character-import",
+      mimeType: request.file.mimetype ?? "",
+      sourceUrl: importedSource?.url ?? "",
+      fallbackExtension: isPng ? ".png" : ".json"
     });
-    if (importedSource) {
-      character = {
-        ...character,
-        source: importedSource
-      };
-    }
+    character = {
+      ...character,
+      source: buildStoredSourceInfo({
+        source: importedSource ?? {},
+        fallbackName: importedSource?.name || "本地导入",
+        localPath
+      })
+    };
     if (isPng) {
       character = {
         ...character,
@@ -2059,7 +4158,7 @@ app.post(
       mergeTagLibrary(data, character.tags);
       return character;
     });
-    response.status(201).json(created);
+    response.status(201).json(materializeResponseCharacter(created));
   } catch (error) {
     response.status(400).json({ error: error.message ?? "角色导入失败。" });
   }
@@ -2067,7 +4166,7 @@ app.post(
 );
 
 app.get("/api/worldbooks", (_request, response) => {
-  response.json(store.snapshot().worldbooks);
+  response.json(store.snapshot().worldbooks.map(materializeResponseWorldbook));
 });
 
 app.post("/api/worldbooks", async (request, response) => {
@@ -2076,19 +4175,46 @@ app.post("/api/worldbooks", async (request, response) => {
     data.worldbooks.unshift(worldbook);
     return worldbook;
   });
-  response.status(201).json(created);
+  response.status(201).json(materializeResponseWorldbook(created));
 });
 
 app.post("/api/import/worldbook", upload.single("file"), async (request, response) => {
   try {
-    const payload = readUploadedJson(request, "worldbook");
-    const worldbook = materializeWorldbookForImport(payload);
+    const payload = readUploadedStructuredPayload(request.file, "worldbook");
+    const importedSource = mergeSourceInfo(
+      {
+        name: request.body.sourceName,
+        url: request.body.sourceUrl,
+        license: request.body.sourceLicense
+      },
+      payload?.source
+    );
+    const localPath = await saveImportedSourceFile({
+      kind: "worldbook",
+      buffer: request.file.buffer,
+      label:
+        String(payload?.name ?? payload?.title ?? "").trim() ||
+        request.file?.originalname ||
+        "worldbook-import",
+      originalName: request.file?.originalname ?? "worldbook-import",
+      mimeType: request.file?.mimetype ?? "",
+      sourceUrl: importedSource?.url ?? "",
+      fallbackExtension: isPngUpload(request.file) ? ".png" : ".json"
+    });
+    const worldbook = {
+      ...materializeWorldbookForImport(payload),
+      source: buildStoredSourceInfo({
+        source: importedSource ?? {},
+        fallbackName: importedSource?.name || "本地导入",
+        localPath
+      })
+    };
     const created = await store.update((data) => {
       data.worldbooks ??= [];
       data.worldbooks.unshift(worldbook);
       return worldbook;
     });
-    response.status(201).json(created);
+    response.status(201).json(materializeResponseWorldbook(created));
   } catch (error) {
     response.status(400).json({ error: error.message ?? "世界书导入失败。" });
   }
@@ -2148,7 +4274,7 @@ app.post("/api/import/worldpack", upload.single("file"), async (request, respons
 });
 
 app.get("/api/worldpacks", (_request, response) => {
-  response.json(store.snapshot().worldPacks ?? []);
+  response.json((store.snapshot().worldPacks ?? []).map(materializeResponseWorldPack));
 });
 
 app.post("/api/worldpacks", async (request, response) => {
@@ -2333,6 +4459,7 @@ app.post("/api/import/conversation", upload.single("file"), async (request, resp
         title: String(payload.title ?? "").trim() || importedCharacterName || importedWorldPackName || "导入聊天",
         characterId: matchedCharacter?.id ?? "",
         worldPackId: matchedWorldPack?.id ?? "",
+        imageGenerationEnabled: payload.conversationConfig?.imageGenerationEnabled === true,
         customAvatarUrl: "",
         userAvatarUrl: "",
         showUserAvatar: false,
@@ -2435,8 +4562,8 @@ app.post("/api/conversations", async (request, response) => {
   const characterId = String(request.body.characterId ?? "").trim();
   const worldPackId = String(request.body.worldPackId ?? "").trim();
 
-  if ((characterId && worldPackId) || (!characterId && !worldPackId)) {
-    response.status(400).json({ error: "请选择角色卡或世界中的一个。" });
+  if (characterId && worldPackId) {
+    response.status(400).json({ error: "角色卡和世界不能同时选择。" });
     return;
   }
 
@@ -2471,13 +4598,14 @@ app.post("/api/conversations", async (request, response) => {
   const created = await store.update((mutable) => {
       const conversation = {
         id: randomUUID(),
-        title: request.body.title || (character ? `与${character.name}的新聊天` : worldPack?.name ?? "新世界会话"),
+        title: request.body.title || (character ? `与${character.name}的新聊天` : worldPack?.name ?? "空白聊天"),
       characterId,
       worldPackId,
       customAvatarUrl: resolvedConfig.customAvatarUrl ?? "",
       userAvatarUrl: resolvedConfig.userAvatarUrl ?? "",
       showUserAvatar: resolvedConfig.showUserAvatar === true,
       backgroundUrl: resolvedConfig.backgroundUrl ?? "",
+      imageGenerationEnabled: request.body.imageGenerationEnabled === true,
       presetId: resolvedConfig.presetId ?? "",
       providerId: resolvedConfig.providerId ?? "",
       model: resolvedConfig.model ?? "",
@@ -2543,6 +4671,9 @@ app.patch("/api/conversations/:id", async (request, response) => {
     }
     if (request.body.backgroundUrl !== undefined) {
       normalizedConversation.backgroundUrl = String(request.body.backgroundUrl ?? "");
+    }
+    if (request.body.imageGenerationEnabled !== undefined) {
+      normalizedConversation.imageGenerationEnabled = request.body.imageGenerationEnabled === true;
     }
     if (request.body.temperature !== undefined) {
       normalizedConversation.temperature = clamp(request.body.temperature, 0, 1, normalizedConversation.temperature ?? 0.7);
@@ -2793,10 +4924,27 @@ app.put("/api/presets", async (request, response) => {
       if (request.body.providers) {
         data.providers = request.body.providers.map((provider) => {
           const existing = data.providers.find((item) => item.id === provider.id);
-          return normalizeProvider({
+          const normalized = normalizeProvider({
             ...provider,
             apiKey: normalizeProviderSecret(provider, existing)
           });
+          normalized.importedModels = Array.isArray(provider?.importedModels)
+            ? provider.importedModels
+                .map((model) => ({
+                  id: String(model?.id ?? "").trim(),
+                  label: String(model?.label ?? "").trim(),
+                  ownedBy: String(model?.ownedBy ?? "").trim()
+                }))
+                .filter((model) => model.id)
+            : Array.isArray(existing?.importedModels)
+              ? existing.importedModels
+              : [];
+          normalized.status = normalizeProviderStatus({
+            ...(existing ?? {}),
+            ...normalized,
+            status: provider?.status ?? existing?.status
+          });
+          return normalized;
         });
       }
       data.presets = normalizePresetSet(data, request.body.presets ?? data.presets);
@@ -2822,8 +4970,30 @@ app.post("/api/providers/models", async (request, response) => {
 
   try {
     const models = await listProviderModels(provider);
+    if (provider.id) {
+      await store.update((data) => {
+        const target = data.providers.find((item) => item.id === provider.id);
+        if (!target) return null;
+        target.status = {
+          state: "ok",
+          message: "运行正常",
+          checkedAt: now()
+        };
+        return target;
+      });
+    }
     response.json({ models });
   } catch (error) {
+    if (provider.id) {
+      await store.update((data) => {
+        updateProviderStatusInData(data, provider.id, {
+          state: "error",
+          message: error.message ?? "读取模型列表失败",
+          checkedAt: now()
+        });
+        return null;
+      });
+    }
     response.status(400).json({ error: error.message ?? "读取模型列表失败。" });
   }
 });
@@ -2844,22 +5014,62 @@ app.post("/api/providers/test-chat", async (request, response) => {
         (preset.providerId === provider.id || preset.providerName === provider.name) && preset.model
       )?.model ?? ""
     ).trim();
+  const useImageGeneration = request.body.imageGeneration === true;
 
   try {
-    const text = await callOpenAICompatible({
-      provider,
-      preset: {
-        model,
-        temperature: 0.2,
-        topP: 1,
-        maxTokens: 80,
-        frequencyPenalty: 0,
-        presencePenalty: 0
-      },
-      messages: [{ role: "user", content: request.body.prompt ?? "请只回复：已连接。" }]
-    });
-    response.json({ ok: true, model, text });
+    const reply = useImageGeneration
+      ? await (async () => {
+          const imageReply = await callOpenAIImageGeneration({
+            provider,
+            preset: {
+              model,
+              temperature: 0.2,
+              topP: 1,
+              maxTokens: 80,
+              frequencyPenalty: 0,
+              presencePenalty: 0
+            },
+            prompt: request.body.prompt ?? "画一张简单的彩色测试图。"
+          });
+          return {
+            model: imageReply?.model ?? model,
+            content: "已生成测试图片。"
+          };
+        })()
+      : await callOpenAICompatible({
+          provider,
+          preset: {
+            model,
+            temperature: 0.2,
+            topP: 1,
+            maxTokens: 80,
+            frequencyPenalty: 0,
+            presencePenalty: 0
+          },
+          messages: [{ role: "user", content: request.body.prompt ?? "请只回复：已连接。" }]
+        });
+    if (provider.id) {
+      await store.update((data) => {
+        updateProviderStatusInData(data, provider.id, {
+          state: "ok",
+          message: "运行正常",
+          checkedAt: now()
+        });
+        return null;
+      });
+    }
+    response.json({ ok: true, model: reply?.model ?? model, text: reply?.content ?? "" });
   } catch (error) {
+    if (provider.id) {
+      await store.update((data) => {
+        updateProviderStatusInData(data, provider.id, {
+          state: "error",
+          message: error.message ?? "模型测试失败。",
+          checkedAt: now()
+        });
+        return null;
+      });
+    }
     response.status(400).json({
       ok: false,
       model,
@@ -2874,6 +5084,7 @@ app.get("/api/explore/search", async (request, response) => {
     const result = await searchExploreEntries(snapshot, {
       query: String(request.query.q ?? ""),
       source: String(request.query.source ?? "all"),
+      status: String(request.query.status ?? "all"),
       page: Number(request.query.page ?? 1),
       perPage: Number(request.query.perPage ?? request.query.per_page ?? 24),
       selectedTags: normalizeTags(String(request.query.tags ?? "")),
@@ -2956,40 +5167,186 @@ app.post("/api/explore/items/:source/:id/import", async (request, response) => {
       source,
       id
     });
-    const sourceUrl = String(explorePayload.sourceInfo?.url ?? detail.item.sourceUrl ?? "").trim();
-    const existingCharacter = (snapshot.characters ?? []).find((item) => item.source?.url === sourceUrl);
+    const repositorySource =
+      detail.localEntry && source === "library"
+        ? mapExploreEntryToRepositoryUrls(detail.localEntry)
+        : mapLocalSourceUrlToRepositoryUrls(String(explorePayload.sourceInfo?.url ?? detail.item.sourceUrl ?? "").trim());
+    const sourceUrl = resolveExplorePayloadSourceUrl({ payload: explorePayload, detail });
+    const downloadUrl = resolveExploreDownloadUrl({ payload: explorePayload, detail });
+    const existingCharacter = (snapshot.characters ?? []).find((item) => sourceUrlMatches(item.source?.url, sourceUrl));
     if (existingCharacter) {
-      response.json({ type: "character", item: existingCharacter, alreadyImported: true });
+      response.json({
+        type: "character",
+        item: materializeResponseCharacter(existingCharacter),
+        alreadyImported: true,
+        sourceSaved: await localSourceFileExists(existingCharacter.source?.localPath)
+      });
       return;
     }
-    const existingWorldbook = (snapshot.worldbooks ?? []).find((item) => item.source?.url === sourceUrl);
+    const existingWorldbook = (snapshot.worldbooks ?? []).find((item) => sourceUrlMatches(item.source?.url, sourceUrl));
     if (existingWorldbook) {
-      response.json({ type: "worldbook", item: existingWorldbook, alreadyImported: true });
+      const existingWorldPack = findImportedWorldPackForSource(snapshot.worldPacks ?? [], sourceUrl, existingWorldbook.id);
+      let worldPackCreated = false;
+      if (!existingWorldPack) {
+        await store.update((data) => {
+          data.worldPacks ??= [];
+          const activePreset = getActivePreset(data);
+          data.worldPacks.unshift(
+            buildImportedWorldPackFromWorldbook({
+              worldbook: existingWorldbook,
+              detail,
+              sourceUrl,
+              activePresetId: activePreset?.id ?? ""
+            })
+          );
+          return true;
+        });
+        worldPackCreated = true;
+      }
+      response.json({
+        type: "worldbook",
+        item: materializeResponseWorldbook(existingWorldbook),
+        alreadyImported: true,
+        sourceSaved: await localSourceFileExists(existingWorldbook.source?.localPath),
+        worldPackCreated
+      });
       return;
     }
 
-    if (detail.item.type === "worldbook" && isExplicitWorldbookPayload(explorePayload.detail)) {
+    if (detail.item.type === "worldbook") {
+      let importSourceBuffer = createImportSourceJsonBuffer(explorePayload.detail ?? {});
+      let importSourceContentType = "application/json; charset=utf-8";
+      let importSourceOriginalName = basenameFromSourceUrl(downloadUrl) || `${detail.item.name || "explore-worldbook"}.json`;
+      let worldbookPayload =
+        explorePayload.detail && typeof explorePayload.detail === "object"
+          ? {
+              ...explorePayload.detail,
+              name:
+                String(explorePayload.detail.name ?? "").trim() ||
+                String(explorePayload.detail.title ?? "").trim() ||
+                detail.item.name
+            }
+          : { name: detail.item.name, entries: [] };
+      if (isExternalExploreImportUrl(downloadUrl)) {
+        const remoteAsset = await fetchRepositoryAsset({
+          url: downloadUrl,
+          fallbackRelativePath: repositorySource?.relativePath ?? ""
+        });
+        importSourceBuffer = remoteAsset.buffer;
+        importSourceContentType = remoteAsset.contentType ?? importSourceContentType;
+        importSourceOriginalName = basenameFromSourceUrl(remoteAsset.resolvedUrl || downloadUrl) || importSourceOriginalName;
+        const remoteExt = path.extname(importSourceOriginalName).toLowerCase();
+        const remotePayload =
+          remoteExt === ".png"
+            ? parsePngCharacterCard(remoteAsset.buffer)
+            : JSON.parse(remoteAsset.buffer.toString("utf8"));
+        worldbookPayload = {
+          ...remotePayload,
+          name:
+            String(remotePayload?.name ?? "").trim() ||
+            String(remotePayload?.title ?? "").trim() ||
+            detail.item.name
+        };
+      } else {
+        importSourceBuffer = createImportSourceJsonBuffer(worldbookPayload);
+      }
+      const normalizedWorldbook = normalizeWorldbook(worldbookPayload);
+      const localizedWorldbookName = buildCardDisplayFields({
+        name: normalizedWorldbook.name,
+        cardName: normalizedWorldbook.name,
+        description: normalizedWorldbook.description,
+        originalDescription: normalizedWorldbook.description,
+        type: "worldbook",
+        summaryLimit: 92
+      }).name;
+      const localPath = await saveImportedSourceFile({
+        kind: "worldbook",
+        buffer: importSourceBuffer,
+        label: localizedWorldbookName || detail.item.name || "explore-worldbook",
+        originalName: importSourceOriginalName,
+        mimeType: importSourceContentType,
+        sourceUrl: downloadUrl || sourceUrl,
+        fallbackExtension: ".json"
+      });
       const worldbook = {
-        ...normalizeWorldbook(explorePayload.detail),
-        source: {
-          name: detail.item.sourceLabel || detail.item.source,
-          url: sourceUrl,
-          license: detail.item.license || explorePayload.sourceInfo?.license || undefined
-        }
+        ...normalizedWorldbook,
+        name: localizedWorldbookName,
+        source: buildStoredSourceInfo({
+          source: {
+            name: detail.item.sourceLabel || detail.item.source,
+            url: sourceUrl,
+            license: detail.item.license || explorePayload.sourceInfo?.license || undefined
+          },
+          fallbackName: detail.item.sourceLabel || detail.item.source || "探索导入",
+          localPath
+        })
       };
       const created = await store.update((data) => {
+        data.worldPacks ??= [];
         data.worldbooks.unshift(worldbook);
-        return worldbook;
+        const activePreset = getActivePreset(data);
+        const worldPack = buildImportedWorldPackFromWorldbook({
+          worldbook,
+          detail,
+          sourceUrl,
+          activePresetId: activePreset?.id ?? ""
+        });
+        data.worldPacks.unshift(worldPack);
+        return { worldbook, worldPack };
       });
-      response.status(201).json({ type: "worldbook", item: created, alreadyImported: false });
+      response.status(201).json({
+        type: "worldbook",
+        item: materializeResponseWorldbook(created.worldbook),
+        alreadyImported: false,
+        sourceSaved: true,
+        worldPackCreated: true
+      });
       return;
     }
 
     let localAvatarUrl = "";
-    if (explorePayload.cardBuffer) {
+    let characterSourcePayload =
+      explorePayload.detail && typeof explorePayload.detail === "object" ? explorePayload.detail : {};
+    let characterCardBuffer = explorePayload.cardBuffer;
+    let characterCardContentType = explorePayload.cardContentType;
+    let importSourceBuffer = Buffer.isBuffer(characterCardBuffer) ? characterCardBuffer : null;
+    let importSourceContentType = characterCardContentType || "";
+    let importSourceOriginalName = basenameFromSourceUrl(downloadUrl) || `${detail.item.name || "explore-character"}.json`;
+
+    if (isExternalExploreImportUrl(downloadUrl)) {
+      const sourceAsset = await fetchRepositoryAsset({
+        url: downloadUrl,
+        fallbackRelativePath: repositorySource?.relativePath ?? ""
+      });
+      const sourceBuffer = sourceAsset.buffer;
+      const sourceContentType = sourceAsset.contentType ?? "";
+      const sourceExt = path.extname(basenameFromSourceUrl(sourceAsset.resolvedUrl || downloadUrl)).toLowerCase();
+      importSourceBuffer = sourceBuffer;
+      importSourceContentType = sourceContentType || importSourceContentType;
+      importSourceOriginalName = basenameFromSourceUrl(sourceAsset.resolvedUrl || downloadUrl) || importSourceOriginalName;
+      if (sourceExt === ".png") {
+        characterCardBuffer = sourceBuffer;
+        characterCardContentType = sourceContentType || "image/png";
+        try {
+          characterSourcePayload = parsePngCharacterCard(sourceBuffer);
+        } catch {
+          characterSourcePayload = characterSourcePayload || {};
+        }
+      } else if (sourceExt === ".json") {
+        characterSourcePayload = JSON.parse(sourceBuffer.toString("utf8"));
+      }
+    }
+
+    if (!importSourceBuffer) {
+      importSourceBuffer = createImportSourceJsonBuffer(characterSourcePayload);
+      importSourceContentType = "application/json; charset=utf-8";
+      importSourceOriginalName = `${detail.item.name || "explore-character"}.json`;
+    }
+
+    if (characterCardBuffer) {
       localAvatarUrl = await saveBufferToUploads(
-        explorePayload.cardBuffer,
-        explorePayload.cardContentType,
+        characterCardBuffer,
+        characterCardContentType,
         `${detail.item.name || "explore-character"}.png`
       );
     } else if (explorePayload.item.imageUrl || explorePayload.item.thumbnailUrl) {
@@ -3008,49 +5365,72 @@ app.post("/api/explore/items/:source/:id/import", async (request, response) => {
 
     const characterPayload = {
       spec:
-        explorePayload.detail?.spec ??
-        explorePayload.detail?.definition?.spec ??
-        explorePayload.detail?.data?.spec ??
+        characterSourcePayload?.spec ??
+        characterSourcePayload?.definition?.spec ??
+        characterSourcePayload?.data?.spec ??
         undefined,
-      ...(explorePayload.detail?.definition ?? explorePayload.detail?.data ?? explorePayload.detail ?? {}),
+      ...(characterSourcePayload?.definition ?? characterSourcePayload?.data ?? characterSourcePayload ?? {}),
       name: explorePayload.item?.name || detail.item.name,
       description:
-        explorePayload.detail?.description ??
-        explorePayload.detail?.definition?.description ??
-        explorePayload.detail?.data?.description ??
+        characterSourcePayload?.description ??
+        characterSourcePayload?.definition?.description ??
+        characterSourcePayload?.data?.description ??
         detail.detail.description,
       first_mes:
-        explorePayload.detail?.first_mes ??
-        explorePayload.detail?.firstMessage ??
-        explorePayload.detail?.definition?.first_mes ??
-        explorePayload.detail?.data?.first_mes ??
+        characterSourcePayload?.first_mes ??
+        characterSourcePayload?.firstMessage ??
+        characterSourcePayload?.definition?.first_mes ??
+        characterSourcePayload?.data?.first_mes ??
         detail.detail.firstMessage,
       personality:
-        explorePayload.detail?.personality ??
-        explorePayload.detail?.definition?.personality ??
-        explorePayload.detail?.data?.personality ??
+        characterSourcePayload?.personality ??
+        characterSourcePayload?.definition?.personality ??
+        characterSourcePayload?.data?.personality ??
         detail.detail.personality,
       scenario:
-        explorePayload.detail?.scenario ??
-        explorePayload.detail?.definition?.scenario ??
-        explorePayload.detail?.data?.scenario ??
+        characterSourcePayload?.scenario ??
+        characterSourcePayload?.definition?.scenario ??
+        characterSourcePayload?.data?.scenario ??
         detail.detail.scenario,
       creator_notes:
-        explorePayload.detail?.creator_notes ??
+        characterSourcePayload?.creator_notes ??
         detail.item.author ??
         detail.item.sourceLabel ??
         "",
       tags: detail.item.tags
     };
 
+    const normalizedImportedCharacter = normalizeCharacter(characterPayload);
+    const localizedCharacterName = buildCardDisplayFields({
+      name: normalizedImportedCharacter.name,
+      cardName: normalizedImportedCharacter.name,
+      description: normalizedImportedCharacter.description,
+      originalDescription: normalizedImportedCharacter.description,
+      type: "character",
+      summaryLimit: 92
+    }).name;
+    const localPath = await saveImportedSourceFile({
+      kind: "character",
+      buffer: importSourceBuffer,
+      label: localizedCharacterName || detail.item.name || "explore-character",
+      originalName: importSourceOriginalName,
+      mimeType: importSourceContentType,
+      sourceUrl: downloadUrl || sourceUrl,
+      fallbackExtension: Buffer.isBuffer(characterCardBuffer) ? ".png" : ".json"
+    });
+
     const character = {
-      ...normalizeCharacter(characterPayload),
-        name: explorePayload.item?.name || detail.item.name,
-      source: {
-        name: detail.item.sourceLabel || detail.item.source,
-        url: sourceUrl,
-        license: detail.item.license || explorePayload.sourceInfo?.license || undefined
-      },
+      ...normalizedImportedCharacter,
+      name: localizedCharacterName,
+      source: buildStoredSourceInfo({
+        source: {
+          name: detail.item.sourceLabel || detail.item.source,
+          url: sourceUrl,
+          license: detail.item.license || explorePayload.sourceInfo?.license || undefined
+        },
+        fallbackName: detail.item.sourceLabel || detail.item.source || "探索导入",
+        localPath
+      }),
       avatarUrl: localAvatarUrl
     };
 
@@ -3058,7 +5438,13 @@ app.post("/api/explore/items/:source/:id/import", async (request, response) => {
       data.characters.unshift(character);
       return character;
     });
-    response.status(201).json({ type: "character", item: created, alreadyImported: false });
+    response.status(201).json({
+      type: "character",
+      item: materializeResponseCharacter(created),
+      alreadyImported: false,
+      sourceSaved: true,
+      downloadUrl: downloadUrl || undefined
+    });
   } catch (error) {
     response.status(400).json({ error: error.message ?? "探索导入失败。" });
   }
@@ -3104,14 +5490,46 @@ app.post("/api/assets", upload.single("file"), async (request, response) => {
 
 app.post("/api/import/backup", upload.single("file"), async (request, response) => {
   try {
-    const payload = readUploadedJson(request, "backup");
-    const requiredArrays = ["characters", "worldbooks", "worldPacks", "conversations", "providers", "presets", "assets"];
-    for (const key of requiredArrays) {
-      if (!Array.isArray(payload[key])) {
-        throw new Error(`备份文件缺少 ${key} 列表。`);
-      }
+    if (!request.file) {
+      throw new Error("No backup uploaded.");
     }
     const backupPath = await backupStoreFile();
+    let payload;
+    let providerSecrets = {};
+    let shouldRehydrateImportSources = false;
+
+    if (backupFileLooksLikeZip(request.file)) {
+      const archive = await readBackupArchive(request.file.buffer);
+      const manifest = archive.manifest ?? {};
+      const snapshot = manifest.snapshot ?? {};
+      const requiredArrays = ["characters", "worldbooks", "worldPacks", "conversations", "providers", "presets", "assets"];
+      for (const key of requiredArrays) {
+        if (!Array.isArray(snapshot[key])) {
+          throw new Error(`备份文件缺少 ${key} 列表。`);
+        }
+      }
+      payload = snapshot;
+      providerSecrets = archive.providerSecrets ?? {};
+      const restored = await persistBackupArchiveFiles(archive.fileEntries);
+      shouldRehydrateImportSources =
+        restored.restoredImportSources.size === 0 &&
+        [...(snapshot.characters ?? []), ...(snapshot.worldbooks ?? []), ...(snapshot.worldPacks ?? [])].some(
+          (item) => String(item?.source?.url ?? "").trim()
+        );
+    } else {
+      payload = readUploadedJson(request.file, "backup");
+      const requiredArrays = ["characters", "worldbooks", "worldPacks", "conversations", "providers", "presets", "assets"];
+      for (const key of requiredArrays) {
+        if (!Array.isArray(payload[key])) {
+          throw new Error(`备份文件缺少 ${key} 列表。`);
+        }
+      }
+    }
+
+    const nextProviders =
+      Object.keys(providerSecrets ?? {}).length > 0
+        ? payload.providers
+        : (payload.providers ?? []).map((provider) => ({ ...provider, apiKey: "" }));
     const nextData = {
       meta: {
         ...(payload.meta ?? {}),
@@ -3123,11 +5541,12 @@ app.post("/api/import/backup", upload.single("file"), async (request, response) 
       worldbooks: payload.worldbooks,
       worldPacks: payload.worldPacks,
       conversations: payload.conversations,
-      providers: payload.providers,
+      providers: nextProviders,
       presets: payload.presets,
       assets: payload.assets
     };
-    const imported = await store.replace(nextData);
+    const imported = await store.replace(nextData, { providerSecrets });
+    const rehydration = shouldRehydrateImportSources ? await rehydrateImportedSourcesIntoStore() : null;
     response.json({
       ok: true,
       backupPath,
@@ -3136,8 +5555,11 @@ app.post("/api/import/backup", upload.single("file"), async (request, response) 
         worldbooks: imported.worldbooks.length,
         worldPacks: imported.worldPacks.length,
         conversations: imported.conversations.length,
-        assets: imported.assets.length
-      }
+        assets: imported.assets.length,
+        providers: imported.providers.length,
+        presets: imported.presets.length
+      },
+      rehydration: rehydration?.counts ?? null
     });
   } catch (error) {
     response.status(400).json({ error: error.message ?? "备份导入失败。" });
@@ -3200,12 +5622,131 @@ app.post("/api/maintenance/cleanup-unused-assets", async (_request, response) =>
   });
 });
 
+app.post("/api/maintenance/reconcile-import-state", async (_request, response) => {
+  let charactersUpdated = 0;
+  let worldbooksUpdated = 0;
+  let worldPacksUpdated = 0;
+
+  const updatedSnapshot = await store.update((data) => {
+    for (const character of data.characters ?? []) {
+      const storedLocalPath = String(character?.source?.localPath ?? "").trim();
+      if (!storedLocalPath) continue;
+      if (sourceHasExistingLocalCopy(character.source)) continue;
+      character.source = buildStoredSourceInfo({
+        source: {
+          ...character.source,
+          localPath: ""
+        },
+        fallbackName: character.source?.name || "本地导入"
+      });
+      character.updatedAt = now();
+      charactersUpdated += 1;
+    }
+
+    for (const worldbook of data.worldbooks ?? []) {
+      const storedLocalPath = String(worldbook?.source?.localPath ?? "").trim();
+      if (!storedLocalPath) continue;
+      if (sourceHasExistingLocalCopy(worldbook.source)) continue;
+      worldbook.source = buildStoredSourceInfo({
+        source: {
+          ...worldbook.source,
+          localPath: ""
+        },
+        fallbackName: worldbook.source?.name || "本地导入"
+      });
+      worldbook.updatedAt = now();
+      worldbooksUpdated += 1;
+    }
+
+    for (const worldPack of data.worldPacks ?? []) {
+      const storedLocalPath = String(worldPack?.source?.localPath ?? "").trim();
+      if (!storedLocalPath) continue;
+      if (sourceHasExistingLocalCopy(worldPack.source)) continue;
+      worldPack.source = buildStoredSourceInfo({
+        source: {
+          ...worldPack.source,
+          localPath: ""
+        },
+        fallbackName: worldPack.source?.name || "导入世界包"
+      });
+      worldPack.updatedAt = now();
+      worldPacksUpdated += 1;
+    }
+
+    return materializeResponseSnapshot(data);
+  });
+
+  response.json({
+    ok: true,
+    counts: {
+      charactersUpdated,
+      worldbooksUpdated,
+      worldPacksUpdated
+    },
+    sample: {
+      characters: updatedSnapshot.characters.slice(0, 5).map((item) => ({
+        id: item.id,
+        name: item.name,
+        localPath: item.source?.localPath ?? null,
+        localPathRelative: item.source?.localPathRelative ?? null
+      })),
+      worldbooks: updatedSnapshot.worldbooks.slice(0, 5).map((item) => ({
+        id: item.id,
+        name: item.name,
+        localPath: item.source?.localPath ?? null,
+        localPathRelative: item.source?.localPathRelative ?? null
+      }))
+    }
+  });
+});
+
+app.post("/api/system/reveal-source-file", async (request, response) => {
+  try {
+    const result = await revealFileInHostEnvironment(String(request.body?.filePath ?? ""));
+    response.json(result);
+  } catch (error) {
+    response.status(400).json({ error: error.message ?? "打开本地目录失败。" });
+  }
+});
+
+app.post("/api/maintenance/rehydrate-import-sources", async (_request, response) => {
+  response.json(await rehydrateImportedSourcesIntoStore());
+});
+
 app.use((error, _request, response, _next) => {
   response.status(400).json({ error: error.message ?? "Unexpected error." });
 });
 
-await store.init();
-await loadExploreIndex();
-app.listen(port, () => {
-  console.log(`LumenTale API listening on http://localhost:${port}`);
-});
+if (shouldServeFrontend) {
+  app.get("*", (request, response, next) => {
+    if (request.path.startsWith("/api")) {
+      next();
+      return;
+    }
+    response.sendFile(path.join(frontendDistDir, "index.html"));
+  });
+}
+
+const startServer = async ({ port: requestedPort = port } = {}) => {
+  await store.init();
+  await loadExploreIndex();
+
+  return new Promise((resolve, reject) => {
+    const server = app.listen(requestedPort, () => {
+      const address = server.address();
+      const actualPort = typeof address === "object" && address ? address.port : requestedPort;
+      console.log(`LumenTale API listening on http://localhost:${actualPort}`);
+      resolve({ server, port: actualPort });
+    });
+    server.on("error", reject);
+  });
+};
+
+if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {
+  startServer().catch((error) => {
+    console.error(error);
+    process.exit(1);
+  });
+}
+
+export { app, startServer };

@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { now } from "./store.js";
+import { isLibraryTag, normalizeTags as normalizeLibraryTags } from "./tag-library.js";
 
 const franchiseTagRules = [
   { tag: "赛马娘", patterns: [/\bumamusume\b|\buma musume\b|\btracen\b|\bhorse girl\b/i] },
@@ -8,14 +9,6 @@ const franchiseTagRules = [
   { tag: "鬼灭之刃", patterns: [/\bdemon slayer\b|\bkimetsu\b|\bhashira\b/i] },
   { tag: "原神", patterns: [/\bgenshin\b|\bteyvat\b/i] },
   { tag: "Vocaloid", patterns: [/\bvocaloid\b|\bhatsune miku\b|\bmiku\b/i] }
-];
-
-const tagAliasRules = [
-  { canonical: "赛马娘", patterns: [/^\s*umamusume\s*$/i, /^\s*uma\s*$/i, /^\s*uma musume\s*$/i] },
-  { canonical: "绝区零", patterns: [/^\s*zzz\s*$/i, /^\s*zenless zone zero\s*$/i] },
-  { canonical: "崩坏：星穹铁道", patterns: [/^\s*hsr\s*$/i, /^\s*honkai[: ]*star rail\s*$/i, /^\s*star rail\s*$/i] },
-  { canonical: "鬼灭之刃", patterns: [/^\s*demon slayer\s*$/i, /^\s*kimetsu(?: no yaiba)?\s*$/i] },
-  { canonical: "原神", patterns: [/^\s*genshin\s*$/i, /^\s*genshin impact\s*$/i] }
 ];
 
 const inferredTagRules = [
@@ -47,24 +40,8 @@ const inferredTagRules = [
 const blockedTags = new Set(["原创", "原创内容"]);
 const contradictoryPairs = [["女性", "男性"]];
 
-const canonicalizeTag = (tag) => {
-  const value = String(tag ?? "").trim();
-  if (!value) return "";
-  for (const rule of tagAliasRules) {
-    if (rule.patterns.some((pattern) => pattern.test(value))) {
-      return rule.canonical;
-    }
-  }
-  return value;
-};
-
 export const normalizeTags = (tags = []) =>
-  [...new Set(
-    (Array.isArray(tags) ? tags : [tags])
-      .flatMap((tag) => String(tag ?? "").split(/[,\u3001\uff0c]/))
-      .map((tag) => canonicalizeTag(tag))
-      .filter((tag) => tag && !blockedTags.has(tag))
-  )];
+  normalizeLibraryTags(tags).filter((tag) => tag && !blockedTags.has(tag));
 
 const clampTags = (tags = [], limit = 6) => normalizeTags(tags).slice(0, limit);
 
@@ -131,7 +108,12 @@ export const suggestCharacterTags = (payload = {}) => {
   const inferred = inferDescriptiveTags(payload).filter(
     (tag) => !["女性", "男性"].includes(tag) || !rawTags.some((raw) => raw.includes(tag))
   );
-  return clampTags(removeContradictions([...franchiseTags, ...inferred, ...rawTags]));
+  const combined = removeContradictions([...franchiseTags, ...inferred, ...rawTags]);
+  const prioritized = [
+    ...combined.filter((tag) => isLibraryTag(tag)),
+    ...combined.filter((tag) => !isLibraryTag(tag))
+  ];
+  return clampTags(prioritized);
 };
 
 const decodeBase64Json = (value) => {
@@ -307,7 +289,7 @@ const normalizeRuntimeIntro = (value = {}) => ({
 const normalizeRuntimeChatRender = (value = {}) => ({
   enabled: value?.enabled === true || Boolean(cleanText(value?.shellEntryHtml)),
   protocol: value?.protocol === "render-block-v1" ? "render-block-v1" : "render-block-v1",
-  placement: value?.placement === "inline-message" ? "inline-message" : "inline-message",
+  placement: value?.placement === "inline-message" ? "inline-message" : "scene-layer",
   shellEntryHtml: cleanText(value?.shellEntryHtml)
 });
 

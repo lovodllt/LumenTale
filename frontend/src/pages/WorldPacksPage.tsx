@@ -2,6 +2,7 @@ import { ChangeEvent, useEffect, useMemo, useRef, useState } from "react";
 import {
   Check,
   Download,
+  FolderOpen,
   Import,
   PackagePlus,
   Play,
@@ -31,7 +32,7 @@ type WorldPacksPageProps = {
   onRefresh: () => Promise<void>;
 };
 
-const tabs = ["基本信息", "开局", "设定", "存档", "导入检查", "来源", "导出"];
+const tabs = ["基本信息", "开局", "设定", "存档", "导入检查", "导出"];
 const worldPackCovers = [worldCampus, worldArchive];
 
 export function WorldPacksPage({
@@ -257,6 +258,15 @@ export function WorldPacksPage({
     setNotice("已删除存档");
   };
 
+  const revealSourceDirectory = async (filePath: string) => {
+    try {
+      const result = await api.revealSourceFileInDesktop(filePath);
+      setNotice(result.mode === "reveal" ? "已定位到当前文件" : "已打开当前文件所在目录");
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : "打开本地目录失败");
+    }
+  };
+
   return (
     <div className="collection-page worldpacks-page-refined">
       <section className="library-main characters-library-main worldpacks-library-main">
@@ -363,6 +373,19 @@ export function WorldPacksPage({
                   </button>
                 </div>
                 <div className="button-row character-action-cluster compact icon-actions">
+                  <span className="button-tooltip-anchor" data-tooltip="打开当前文件保存位置" data-tooltip-direction="bottom">
+                    <button
+                      className="icon-button"
+                      type="button"
+                      onClick={(event) => {
+                        event.currentTarget.blur();
+                        if (draft.source?.localPath) void revealSourceDirectory(draft.source.localPath);
+                      }}
+                      disabled={!draft.source?.localPath}
+                    >
+                      <FolderOpen size={17} />
+                    </button>
+                  </span>
                   <button className="icon-button" onClick={closePack} title="关闭">
                     <X size={17} />
                   </button>
@@ -555,16 +578,6 @@ export function WorldPacksPage({
                       </div>
                     </article>
                   ))}
-                </div>
-              )}
-
-              {activeTab === "来源" && (
-                <div className="entry-stack worldpack-source-stack-refined">
-                  <article className="character-tab-panel">
-                    <strong>{draft.source?.name ?? "本地创建"}</strong>
-                    <p>{draft.source?.url ?? "这个世界包没有外部来源记录。"}</p>
-                    {draft.source?.license && <p>{draft.source.license}</p>}
-                  </article>
                 </div>
               )}
 

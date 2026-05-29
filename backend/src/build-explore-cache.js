@@ -4,42 +4,32 @@ import { fileURLToPath } from "node:url";
 import sharp from "sharp";
 import {
   builtinExploreSources,
-  extractBackgroundSummary,
   fetchExploreImageAsset,
   searchExploreItems
 } from "./explore.js";
 import { dedupePreviewEntries, finalizePreviewTags } from "./explore-cache.js";
-import { normalizeExploreOriginalFileName, normalizeExploreThumbFileName } from "./explore-library.js";
+import {
+  buildExploreCardRecord,
+  buildExploreIndexEntry,
+  ensureExploreLibraryDirs,
+  getExploreImageDiskPath,
+  exploreLibraryIndexPath,
+  exploreLibraryVersion,
+  writeExploreCardRecord,
+  writeExploreLibraryIndex
+} from "./explore-library.js";
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const rootDir = path.resolve(__dirname, "..");
-const dataDir = path.join(rootDir, "data", "explore-cache");
-const thumbDir = path.join(dataDir, "thumbs");
-const fullDir = path.join(dataDir, "full");
-const indexPath = path.join(dataDir, "index.json");
 const characterSources = builtinExploreSources.filter((source) => source.type === "character");
 
-const normalizeExploreImageVariant = (value) => (value === "full" ? "full" : "thumb");
-const exploreImageDiskPath = (entry, variant) =>
-  path.join(
-    normalizeExploreImageVariant(variant) === "full" ? fullDir : thumbDir,
-    normalizeExploreImageVariant(variant) === "full"
-      ? normalizeExploreOriginalFileName(entry.source, entry.id)
-      : normalizeExploreThumbFileName(entry.source, entry.id)
-  );
-
-const renderExploreImage = async (buffer, variant) => {
-  const pipeline = sharp(buffer, { animated: false }).rotate();
-  if (variant === "thumb") {
-    return pipeline.resize({ width: 220, height: 300, fit: "cover", position: "attention" }).webp({ quality: 68 }).toBuffer();
-  }
-  return pipeline.resize({ width: 960, height: 1280, fit: "inside", withoutEnlargement: true }).webp({ quality: 84 }).toBuffer();
-};
+const renderExploreImage = async (buffer) =>
+  sharp(buffer, { animated: false })
+    .rotate()
+    .resize({ width: 960, height: 1280, fit: "inside", withoutEnlargement: true })
+    .webp({ quality: 84 })
+    .toBuffer();
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const requestTimeoutMs = 30_000;
-
-const decodeIdPath = (id) => Buffer.from(String(id), "base64url").toString("utf8");
 
 const runWithConcurrency = async (items, limit, worker) => {
   const results = new Array(items.length);
@@ -112,7 +102,6 @@ const collectCandidates = async () => {
         warnings: item.warnings ?? [],
         license: item.license,
         sourceUrl: item.sourceUrl,
-        path: decodeIdPath(item.id),
         hasImage: Boolean(item.thumbnailUrl)
       });
     }
@@ -123,11 +112,11 @@ const collectCandidates = async () => {
 
 const readExistingManifest = async () => {
   try {
-    const raw = await fs.readFile(indexPath, "utf8");
+    const raw = await fs.readFile(exploreLibraryIndexPath, "utf8");
     const parsed = JSON.parse(raw);
-    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : { cards: [] };
   } catch {
-    return {};
+    return { cards: [] };
   }
 };
 
@@ -161,30 +150,6 @@ const fetchImageWithRetry = async (entry, retries = 4) => {
   throw lastError;
 };
 
-const buildManifest = (entries = []) =>
-  Object.fromEntries(
-    entries.map((entry) => [
-      `${entry.source}:${entry.id}`,
-      {
-        source: entry.source,
-        id: entry.id,
-        type: entry.type,
-        sourceLabel: entry.sourceLabel,
-        name: entry.name,
-        author: entry.author,
-        description: entry.description,
-        originalDescription: entry.originalDescription,
-        cardSummary: extractBackgroundSummary(entry.description || entry.originalDescription, 120),
-        tags: entry.tags,
-        adult: entry.adult === true,
-        warnings: entry.warnings,
-        license: entry.license,
-        sourceUrl: entry.sourceUrl,
-        path: entry.path
-      }
-    ])
-  );
-
 const cleanupImageDirectory = async (directory, keepFiles) => {
   await fs.mkdir(directory, { recursive: true });
   const currentFiles = await fs.readdir(directory);
@@ -196,8 +161,7 @@ const cleanupImageDirectory = async (directory, keepFiles) => {
 };
 
 const main = async () => {
-  await fs.mkdir(thumbDir, { recursive: true });
-  await fs.mkdir(fullDir, { recursive: true });
+  await ensureExploreLibraryDirs();
 
   const candidates = await collectCandidates();
   const { kept, removed } = dedupePreviewEntries(candidates);
@@ -213,43 +177,30 @@ const main = async () => {
   console.log(`Keeping ${finalized.length} local preview entries.`);
 
   const existingManifest = await readExistingManifest();
-  const keepThumbFiles = new Set();
-  const keepFullFiles = new Set();
+  const keepImageFiles = new Set();
   const successfulEntries = [];
   let skippedCount = 0;
 
   await runWithConcurrency(finalized, 3, async (entry, index) => {
-    const thumbPath = exploreImageDiskPath(entry, "thumb");
-    const fullPath = exploreImageDiskPath(entry, "full");
-    const thumbFile = path.basename(thumbPath);
-    const fullFile = path.basename(fullPath);
+    const imagePath = getExploreImageDiskPath(entry.source, entry.id);
+    const imageFile = path.basename(imagePath);
 
     try {
-      const hasThumb = await fileExists(thumbPath);
-      const hasFull = await fileExists(fullPath);
-
-      if (!hasThumb || !hasFull) {
+      const hasImage = await fileExists(imagePath);
+      if (!hasImage) {
         const { buffer } = await fetchImageWithRetry(entry);
-        const [thumbBuffer, fullBuffer] = await Promise.all([
-          hasThumb ? null : renderExploreImage(buffer, "thumb"),
-          hasFull ? null : renderExploreImage(buffer, "full")
-        ]);
-
-        await Promise.all([
-          hasThumb ? Promise.resolve() : fs.writeFile(thumbPath, thumbBuffer),
-          hasFull ? Promise.resolve() : fs.writeFile(fullPath, fullBuffer)
-        ]);
+        await fs.writeFile(imagePath, await renderExploreImage(buffer));
       }
 
-      keepThumbFiles.add(thumbFile);
-      keepFullFiles.add(fullFile);
+      keepImageFiles.add(imageFile);
       successfulEntries.push(entry);
     } catch (error) {
       skippedCount += 1;
-      const previous = existingManifest[`${entry.source}:${entry.id}`];
-      if (previous && (await fileExists(thumbPath))) {
-        keepThumbFiles.add(thumbFile);
-        if (await fileExists(fullPath)) keepFullFiles.add(fullFile);
+      const previous = Array.isArray(existingManifest.cards)
+        ? existingManifest.cards.find((item) => item.id === entry.id)
+        : null;
+      if (previous && (await fileExists(imagePath))) {
+        keepImageFiles.add(imageFile);
         successfulEntries.push(entry);
         console.warn(`Keeping existing cached preview for ${entry.name}`);
       } else {
@@ -263,13 +214,47 @@ const main = async () => {
   });
 
   const successfulManifestEntries = successfulEntries.sort((left, right) => left.name.localeCompare(right.name, "zh-Hans-CN"));
-  await fs.writeFile(indexPath, `${JSON.stringify(buildManifest(successfulManifestEntries), null, 2)}\n`, "utf8");
-  await cleanupImageDirectory(thumbDir, keepThumbFiles);
-  await cleanupImageDirectory(fullDir, keepFullFiles);
+  const cards = [];
+  for (const entry of successfulManifestEntries) {
+    const card = buildExploreCardRecord({
+      source: entry.source,
+      id: entry.id,
+      type: entry.type,
+      sourceLabel: entry.sourceLabel,
+      name: entry.name,
+      author: entry.author,
+      description: entry.description,
+      originalDescription: entry.originalDescription,
+      tags: entry.tags,
+      adult: entry.adult === true,
+      warnings: entry.warnings ?? [],
+      license: entry.license,
+      sourceUrl: entry.sourceUrl,
+      downloadUrl: entry.downloadUrl,
+      imported: false
+    });
+    await writeExploreCardRecord(card);
+    cards.push(
+      buildExploreIndexEntry(card, {
+        source: entry.source,
+        type: entry.type,
+        sourceLabel: entry.sourceLabel,
+        sourceUrl: entry.sourceUrl,
+        license: entry.license,
+        adult: entry.adult === true,
+        warnings: entry.warnings ?? []
+      })
+    );
+  }
+  await writeExploreLibraryIndex({
+    version: exploreLibraryVersion,
+    total: cards.length,
+    cards
+  });
+  await cleanupImageDirectory(path.dirname(getExploreImageDiskPath("library", "sample")), keepImageFiles);
 
-  console.log(`Wrote index to ${indexPath}`);
-  console.log(`Thumbnail cache: ${thumbDir}`);
-  console.log(`Full preview cache: ${fullDir}`);
+  console.log(`Wrote index to ${exploreLibraryIndexPath}`);
+  console.log(`Preview cache: ${path.dirname(getExploreImageDiskPath("library", "sample"))}`);
   console.log(`Final manifest entries: ${successfulManifestEntries.length}`);
   console.log(`Skipped during fetch: ${skippedCount}`);
 };

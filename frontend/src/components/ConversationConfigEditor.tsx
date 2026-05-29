@@ -1,4 +1,6 @@
 import type { ConversationConfigTemplate, Preset, Provider } from "../lib/types";
+import { modelParameterHelp } from "../lib/modelParameterHelp";
+import { TooltipLabel } from "./TooltipLabel";
 
 type ConversationConfigEditorProps = {
   config?: ConversationConfigTemplate;
@@ -89,7 +91,7 @@ export function ConversationConfigEditor({
             <input value={value.model ?? ""} onChange={(event) => patch({ model: event.target.value })} placeholder="留空则跟随预设" />
           </label>
           <label>
-            温度
+            <TooltipLabel label="温度" tooltip={modelParameterHelp.temperature} />
             <input
               type="number"
               min="0"
@@ -101,7 +103,7 @@ export function ConversationConfigEditor({
             />
           </label>
           <label>
-            Top P
+            <TooltipLabel label="Top P" tooltip={modelParameterHelp.topP} />
             <input
               type="number"
               min="0"
@@ -113,7 +115,7 @@ export function ConversationConfigEditor({
             />
           </label>
           <label>
-            Max Tokens
+            <TooltipLabel label="最大输出长度" tooltip={modelParameterHelp.maxTokens} />
             <input
               type="number"
               min="64"
@@ -125,7 +127,7 @@ export function ConversationConfigEditor({
             />
           </label>
           <label>
-            Frequency Penalty
+            <TooltipLabel label="频率惩罚" tooltip={modelParameterHelp.frequencyPenalty} />
             <input
               type="number"
               min="-2"
@@ -137,7 +139,7 @@ export function ConversationConfigEditor({
             />
           </label>
           <label>
-            Presence Penalty
+            <TooltipLabel label="存在惩罚" tooltip={modelParameterHelp.presencePenalty} />
             <input
               type="number"
               min="-2"

@@ -1,4 +1,5 @@
 import fs from "node:fs/promises";
+import { existsSync } from "node:fs";
 import crypto from "node:crypto";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -12,22 +13,22 @@ import {
   normalizeExploreSourceUrl
 } from "./explore-catalog.js";
 
-export const exploreLibraryVersion = 2;
+export const exploreLibraryVersion = 5;
 export const exploreLibraryIndexFile = "index.json";
 export const exploreLibraryCardsDir = "cards";
 export const exploreLibraryImagesDir = "images";
-export const exploreLibraryOriginalsDir = "originals";
-export const exploreLibraryThumbsDir = "thumbs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, "..");
+const projectRoot = path.resolve(rootDir, "..");
+const sourceRootDir = path.join(projectRoot, "source");
+const sourceCharactersDir = path.join(sourceRootDir, "characters");
+const sourceWorldsDir = path.join(sourceRootDir, "worlds");
 
 export const exploreLibraryRoot = path.join(rootDir, "fixtures", "explore-cache");
 export const exploreLibraryIndexPath = path.join(exploreLibraryRoot, exploreLibraryIndexFile);
 export const exploreLibraryCardsPath = path.join(exploreLibraryRoot, exploreLibraryCardsDir);
 export const exploreLibraryImagesPath = path.join(exploreLibraryRoot, exploreLibraryImagesDir);
-export const exploreLibraryOriginalsPath = path.join(exploreLibraryRoot, exploreLibraryOriginalsDir);
-export const exploreLibraryThumbsPath = path.join(exploreLibraryRoot, exploreLibraryThumbsDir);
 
 const fandomTagMap = {
   Umamusume: "赛马娘",
@@ -98,6 +99,8 @@ export const normalizeExploreMarkdown = (value = "") =>
     .replace(/#\s+#/g, "##")
     .trim();
 
+const shortExploreIdPattern = /^[0-9a-f]{8}$/i;
+
 const decodeExploreIdPath = (id = "") => {
   try {
     return Buffer.from(String(id ?? "").trim(), "base64url").toString("utf8");
@@ -108,42 +111,145 @@ const decodeExploreIdPath = (id = "") => {
 
 const sanitizeExploreFileStem = (value = "") =>
   String(value ?? "")
-    .normalize("NFKD")
-    .replace(/[\u0300-\u036f]/g, "")
-    .replace(/[^\p{L}\p{N}]+/gu, "-")
-    .replace(/^-+|-+$/g, "")
-    .replace(/-{2,}/g, "-")
+    .normalize("NFC")
+    .replace(/[\u0000-\u001f\u007f]/g, " ")
+    .replace(/[<>:"/\\|?*]+/g, "-")
+    .replace(/\s+/g, " ")
+    .replace(/[. ]+$/g, "")
     .trim() || "untitled";
 
-export const getExploreArtifactStem = (source, id) => {
-  const decodedPath = decodeExploreIdPath(id);
+const extractExploreCandidateBasenames = (values = []) =>
+  values
+    .map((value) => String(value ?? "").trim())
+    .filter(Boolean)
+    .flatMap((value) => {
+      const candidates = [path.basename(value)];
+      try {
+        const url = new URL(value);
+        candidates.push(path.basename(decodeURIComponent(url.pathname)));
+      } catch {}
+      return candidates;
+    })
+    .filter(Boolean);
+
+const normalizeArtifactInput = (sourceOrCard, id = "") =>
+  sourceOrCard && typeof sourceOrCard === "object"
+    ? sourceOrCard
+    : {
+        source: sourceOrCard,
+        id
+      };
+
+export const deriveExploreShortId = (sourceOrCard, id = "") => {
+  const input = normalizeArtifactInput(sourceOrCard, id);
+  const candidateId = String(input?.id ?? "").trim();
+  const fileCandidates = extractExploreCandidateBasenames([
+    input?.sourceUrl,
+    input?.downloadUrl,
+    input?.cardFile,
+    input?.imageFile
+  ]);
+  for (const fileName of fileCandidates) {
+    const match = fileName.match(/__([0-9a-f]{8})\.[^.]+$/i);
+    if (match?.[1]) {
+      return match[1].toLowerCase();
+    }
+  }
+
+  if (shortExploreIdPattern.test(candidateId)) {
+    return candidateId.toLowerCase();
+  }
+
+  return crypto.createHash("sha1").update(`${String(input?.source ?? "").trim()}:${candidateId}`).digest("hex").slice(0, 8);
+};
+
+const deriveExploreTitleStem = (sourceOrCard, id = "") => {
+  const input = normalizeArtifactInput(sourceOrCard, id);
+  const explicitTitle = sanitizeExploreFileStem(String(input?.originalName ?? input?.name ?? input?.cardName ?? "").trim());
+  if (explicitTitle && explicitTitle !== "untitled") {
+    return explicitTitle;
+  }
+  const fileCandidates = extractExploreCandidateBasenames([
+    input?.sourceUrl,
+    input?.downloadUrl,
+    input?.cardFile,
+    input?.imageFile
+  ]);
+  for (const fileName of fileCandidates) {
+    const match = fileName.match(/^(.*?)__([0-9a-f]{8})\.[^.]+$/i);
+    if (match?.[1]) {
+      return sanitizeExploreFileStem(match[1]);
+    }
+  }
+
+  const decodedPath = decodeExploreIdPath(String(input?.id ?? "").trim());
   const decodedParts = decodedPath.split("/").filter(Boolean);
   const folderTitle = String(decodedParts.at(-2) ?? "").replace(/\s*\([^)]*\)\s*$/, "").trim();
   const fileTitle = String(decodedParts.at(-1) ?? "").replace(/\.[^.]+$/, "").trim();
-  const fallbackTitle = String(source ?? "").trim();
-  const titleStem = sanitizeExploreFileStem(folderTitle || fileTitle || fallbackTitle || String(id ?? ""));
-  const shortId = crypto.createHash("sha1").update(`${String(source ?? "").trim()}:${String(id ?? "").trim()}`).digest("hex").slice(0, 8);
-  return `${titleStem}__${shortId}`;
+  const fallbackTitle = String(input?.name ?? input?.source ?? "").trim();
+  return sanitizeExploreFileStem(folderTitle || fileTitle || fallbackTitle || String(input?.id ?? "").trim());
+};
+
+const inferExploreRepositoryExtension = (sourceOrCard, id = "") => {
+  const input = normalizeArtifactInput(sourceOrCard, id);
+  const fileCandidates = extractExploreCandidateBasenames([input?.downloadUrl, input?.sourceUrl]);
+  for (const fileName of fileCandidates) {
+    const ext = path.extname(fileName).toLowerCase();
+    if (/^\.[a-z0-9]{1,8}$/i.test(ext)) {
+      return ext;
+    }
+  }
+  if (String(input?.source ?? "").trim() === "github-st-presets" && String(input?.type ?? "").trim() === "character") {
+    return ".png";
+  }
+  return String(input?.type ?? "").trim() === "worldbook" ? ".json" : ".png";
+};
+
+export const buildExploreRepositoryAssetFileName = (sourceOrCard, id = "") => {
+  const input = normalizeArtifactInput(sourceOrCard, id);
+  return `${deriveExploreTitleStem(input)}__${deriveExploreShortId(input)}${inferExploreRepositoryExtension(input)}`;
+};
+
+export const buildExploreRepositoryRelativePath = (sourceOrCard, id = "") => {
+  const input = normalizeArtifactInput(sourceOrCard, id);
+  const fileName = buildExploreRepositoryAssetFileName(input);
+  const preferredScope = String(input?.type ?? "").trim() === "worldbook" ? "worlds" : "characters";
+  const preferredDir = preferredScope === "worlds" ? sourceWorldsDir : sourceCharactersDir;
+  if (existsSync(path.join(preferredDir, fileName))) {
+    return `${preferredScope}/${fileName}`;
+  }
+  for (const [scope, baseDir] of [
+    ["characters", sourceCharactersDir],
+    ["worlds", sourceWorldsDir]
+  ]) {
+    if (existsSync(path.join(baseDir, fileName))) {
+      return `${scope}/${fileName}`;
+    }
+  }
+  const scope = String(input?.type ?? "").trim() === "worldbook" ? "worlds" : "characters";
+  return `${scope}/${fileName}`;
+};
+
+export const buildExploreRepositoryBlobUrl = (sourceOrCard, id = "") => {
+  const relativePath = buildExploreRepositoryRelativePath(sourceOrCard, id);
+  return `https://github.com/lovodllt/LumenTale_card/blob/main/${relativePath
+    .split("/")
+    .map(encodeURIComponent)
+    .join("/")}`;
+};
+
+export const getExploreArtifactStem = (sourceOrCard, id = "") => {
+  const input = normalizeArtifactInput(sourceOrCard, id);
+  return `${deriveExploreTitleStem(input)}__${deriveExploreShortId(input)}`;
 };
 
 export { normalizeExploreBaseUrl, normalizeExploreSourceUrl };
 
-export const normalizeExploreCardFileName = (source, id) =>
-  `${getExploreArtifactStem(source, id)}.json`;
+export const normalizeExploreCardFileName = (sourceOrCard, id = "") =>
+  `${getExploreArtifactStem(sourceOrCard, id)}.json`;
 
-export const normalizeExploreImageFileName = (source, id) =>
-  `${getExploreArtifactStem(source, id)}.webp`;
-
-export const normalizeExploreOriginalFileName = (source, id) =>
-  `${getExploreArtifactStem(source, id)}.png`;
-
-export const normalizeExploreThumbFileName = (source, id) =>
-  `${getExploreArtifactStem(source, id)}.webp`;
-
-const buildExploreUid = (source, id) => `${String(source ?? "").trim()}:${String(id ?? "").trim()}`;
-
-const buildExploreImageUrl = (source, id) =>
-  `/api/explore/image/library/${encodeURIComponent(String(source ?? "").trim())}/${encodeURIComponent(String(id ?? "").trim())}?variant=full`;
+export const normalizeExploreImageFileName = (sourceOrCard, id = "") =>
+  `${getExploreArtifactStem(sourceOrCard, id)}.webp`;
 
 const stripMarkdownDecorators = (value = "") =>
   String(value ?? "")
@@ -181,6 +287,8 @@ const cleanParagraph = (value = "") =>
     .join(" ")
     .replace(/\s+/g, " ")
     .trim();
+
+const containsCjk = (value = "") => /[\u3400-\u9fff]/u.test(String(value ?? ""));
 
 const splitParagraphs = (value = "") =>
   normalizeExploreMarkdown(value)
@@ -357,9 +465,20 @@ const normalizeTagSet = ({ tags = [], sourceUrl = "" } = {}) => {
   return [...new Set(ordered)].filter(Boolean).slice(0, 10);
 };
 
-const deriveDownloadUrl = ({ source = "", type = "character", sourceUrl = "", downloadUrl = "" } = {}) => {
+const deriveDownloadUrl = ({ source = "", type = "character", sourceUrl = "", downloadUrl = "", name = "", id = "" } = {}) => {
   const explicit = String(downloadUrl ?? "").trim();
   if (explicit) return explicit;
+
+  if (source && type) {
+    return buildExploreRepositoryBlobUrl({
+      source,
+      type,
+      sourceUrl,
+      downloadUrl,
+      name,
+      id
+    });
+  }
 
   const normalizedSourceUrl = normalizeExploreSourceUrl(sourceUrl);
   if (!normalizedSourceUrl) return "";
@@ -482,13 +601,26 @@ export const readAllExploreCards = async () => {
   const cards = [];
   for (const file of files) {
     const raw = await fs.readFile(path.join(exploreLibraryCardsPath, file), "utf8");
-    cards.push(JSON.parse(raw));
+    const stem = file.replace(/\.json$/i, "");
+    const imageFile = `${stem}.webp`;
+    const imageExists = await fs.access(path.join(exploreLibraryImagesPath, imageFile)).then(() => true).catch(() => false);
+    if (!imageExists) {
+      await fs.unlink(path.join(exploreLibraryCardsPath, file)).catch(() => {});
+      continue;
+    }
+    cards.push({
+      ...JSON.parse(raw),
+      cardFile: `${exploreLibraryCardsDir}/${file}`,
+      imageFile: `${exploreLibraryImagesDir}/${imageFile}`
+    });
   }
   return cards;
 };
 
-export const rebuildExploreLibraryIndex = async (cards = []) => {
-  const normalizedCards = [...cards].sort((left, right) => String(left.name ?? "").localeCompare(String(right.name ?? ""), "zh-Hans-CN"));
+export const rebuildExploreLibraryIndex = async (cards = [], previousIndexCards = []) => {
+  const normalizedCards = [...cards]
+    .filter((card) => Boolean(String(card?.imageFile ?? card?.imageUrl ?? "").trim()))
+    .sort((left, right) => String(left.name ?? "").localeCompare(String(right.name ?? ""), "zh-Hans-CN"));
   const index = {
     version: exploreLibraryVersion,
     total: normalizedCards.length,
@@ -519,21 +651,79 @@ export const getExploreCardDiskPath = (source, id) =>
 export const getExploreImageDiskPath = (source, id) =>
   path.join(exploreLibraryImagesPath, normalizeExploreImageFileName(source, id));
 
-export const getExploreOriginalDiskPath = (source, id) =>
-  path.join(exploreLibraryOriginalsPath, normalizeExploreOriginalFileName(source, id));
+const resolveExploreLibraryPathById = async ({ directory, extension, source, id, indexEntry = null }) => {
+  const preferredRelativePath =
+    extension === ".json"
+      ? String(indexEntry?.cardFile ?? "").trim()
+      : String(indexEntry?.imageFile ?? "").trim();
+  if (preferredRelativePath) {
+    const preferredPath = path.resolve(exploreLibraryRoot, preferredRelativePath);
+    if (!path.relative(exploreLibraryRoot, preferredPath).startsWith("..")) {
+      try {
+        await fs.access(preferredPath);
+        return preferredPath;
+      } catch {}
+    }
+  }
 
-export const getExploreThumbDiskPath = (source, id) =>
-  path.join(exploreLibraryThumbsPath, normalizeExploreThumbFileName(source, id));
+  const directPath = path.join(directory, `${String(id ?? "").trim()}${extension}`);
+  try {
+    await fs.access(directPath);
+    return directPath;
+  } catch {}
+
+  await ensureExploreLibraryDirs();
+  const suffix = `__${String(id ?? "").trim()}${extension}`.toLowerCase();
+  const files = await fs.readdir(directory);
+  const matched = files.find((file) => file.toLowerCase().endsWith(suffix));
+  if (matched) {
+    return path.join(directory, matched);
+  }
+
+  return "";
+};
+
+export const resolveExploreCardDiskPath = async (source, id, indexEntry = null) =>
+  resolveExploreLibraryPathById({
+    directory: exploreLibraryCardsPath,
+    extension: ".json",
+    source,
+    id,
+    indexEntry
+  });
+
+export const resolveExploreImageDiskPath = async (source, id, indexEntry = null) =>
+  resolveExploreLibraryPathById({
+    directory: exploreLibraryImagesPath,
+    extension: ".webp",
+    source,
+    id,
+    indexEntry
+  });
 
 export const writeExploreCardRecord = async (card) => {
   await ensureExploreLibraryDirs();
-  const targetPath = getExploreCardDiskPath(card.source, card.id);
+  const targetPath = getExploreCardDiskPath(card, card.id);
   await fs.writeFile(targetPath, `${JSON.stringify(card, null, 2)}\n`, "utf8");
   return targetPath;
 };
 
-export const readExploreCardRecord = async (source, id) => {
-  const raw = await fs.readFile(getExploreCardDiskPath(source, id), "utf8");
+export const readExploreCardRecord = async (source, id, indexEntry = null) => {
+  const targetPath = await resolveExploreCardDiskPath(source, id, indexEntry);
+  if (!targetPath) {
+    throw new Error("探索卡记录不存在。");
+  }
+  const raw = await fs.readFile(targetPath, "utf8");
+  return JSON.parse(raw);
+};
+
+export const readExploreCardRecordByFile = async (relativeCardFile = "") => {
+  const normalized = String(relativeCardFile ?? "").trim();
+  const targetPath = path.resolve(exploreLibraryRoot, normalized);
+  if (!normalized || path.relative(exploreLibraryRoot, targetPath).startsWith("..")) {
+    throw new Error("无效的探索卡文件路径。");
+  }
+  const raw = await fs.readFile(targetPath, "utf8");
   return JSON.parse(raw);
 };
 
@@ -598,6 +788,7 @@ export const buildExploreCardRecord = ({
   type = "character",
   sourceLabel = "",
   name = "",
+  originalName = "",
   author = "",
   description = "",
   originalDescription = "",
@@ -610,12 +801,25 @@ export const buildExploreCardRecord = ({
   license = "",
   sourceUrl = "",
   downloadUrl = "",
+  cardFile = "",
+  imageFile = "",
   imported = false
 } = {}) => {
+  const shortId = deriveExploreShortId({
+    source,
+    id,
+    name,
+    sourceUrl,
+    downloadUrl,
+    cardFile,
+    imageFile
+  });
   const normalizedSourceUrl = normalizeExploreSourceUrl(sourceUrl);
   const normalizedDownloadUrl = deriveDownloadUrl({
     source,
     type,
+    id: shortId,
+    name,
     sourceUrl: normalizedSourceUrl,
     downloadUrl
   });
@@ -623,15 +827,17 @@ export const buildExploreCardRecord = ({
     tags,
     sourceUrl: normalizedSourceUrl
   });
-  const normalizedDescription = normalizeExploreDetailDescription({
-    name,
-    description,
-    originalDescription,
-    personality,
-    scenario
-  });
-  const uid = buildExploreUid(source, id);
-  const imageUrl = buildExploreImageUrl(source, id);
+  const preferredDescription = normalizeExploreMarkdown(description);
+  const normalizedDescription =
+    preferredDescription && containsCjk(preferredDescription)
+      ? preferredDescription
+      : normalizeExploreDetailDescription({
+          name,
+          description,
+          originalDescription,
+          personality,
+          scenario
+        });
   const displayFields = buildCardDisplayFields({
     name,
     cardName: name,
@@ -642,60 +848,41 @@ export const buildExploreCardRecord = ({
   });
 
   return {
-    version: exploreLibraryVersion,
-    uid,
-    id,
-    source,
+    id: shortId,
     type,
-    sourceLabel,
     name: displayFields.name,
-    cardName: displayFields.cardName,
-    author: String(author ?? "").trim(),
+    originalName: String(originalName ?? "").trim() || String(name ?? "").trim(),
+    author:
+      String(source ?? "").trim() === "github-st-presets" && !String(author ?? "").trim()
+        ? "Prolix OCs"
+        : String(author ?? "").trim(),
     description: normalizedDescription,
     originalDescription: normalizeExploreMarkdown(originalDescription || description),
     cardSummary: displayFields.cardSummary || extractBackgroundSummary(normalizedDescription, 92),
-    firstMessage: String(firstMessage ?? "").trim(),
-    personality: String(personality ?? "").trim(),
-    scenario: String(scenario ?? "").trim(),
     tags: normalizedTags,
-    adult: adult === true,
-    warnings: Array.isArray(warnings) ? warnings.map((value) => String(value).trim()).filter(Boolean) : [],
-    license: String(license ?? "").trim(),
-    sourceUrl: normalizedSourceUrl,
     downloadUrl: normalizedDownloadUrl,
-    imageUrl,
     imported: imported === true
   };
 };
 
 export const buildExploreIndexEntry = (card) => ({
-  ...buildCardDisplayFields({
-    name: card.name,
-    cardName: card.cardName,
-    description: card.description,
-    originalDescription: card.originalDescription,
-    type: card.type,
-    summaryLimit: 92
-  }),
-  uid: card.uid || buildExploreUid(card.source, card.id),
-  source: card.source,
-  id: card.id,
-  type: card.type,
-  sourceLabel: card.sourceLabel,
-  author: card.author,
-  description: card.description,
-  originalDescription: card.originalDescription,
-  cardSummary: card.cardSummary || extractBackgroundSummary(card.description, 92),
-  tags: normalizeTagSet({ tags: card.tags, sourceUrl: card.sourceUrl }),
-  adult: card.adult === true,
-  warnings: Array.isArray(card.warnings) ? card.warnings : [],
-  license: card.license || "",
-  sourceUrl: card.sourceUrl || "",
-  downloadUrl: card.downloadUrl || "",
-  imageUrl: card.imageUrl || buildExploreImageUrl(card.source, card.id),
-  thumbnailUrl: card.imageUrl || buildExploreImageUrl(card.source, card.id),
-  imported: card.imported === true,
-  cardFile: `${exploreLibraryCardsDir}/${normalizeExploreCardFileName(card.source, card.id)}`,
-  imageFile: `${exploreLibraryImagesDir}/${normalizeExploreImageFileName(card.source, card.id)}`,
-  originalFile: `${exploreLibraryOriginalsDir}/${normalizeExploreOriginalFileName(card.source, card.id)}`
+  id: String(card?.id ?? "").trim(),
+  source: "library",
+  sourceLabel: "library",
+  type: String(card?.type ?? "character").trim() === "worldbook" ? "worldbook" : "character",
+  name: String(card?.name ?? "").trim(),
+  originalName: String(card?.originalName ?? "").trim(),
+  cardName: String(card?.name ?? "").trim(),
+  author: String(card?.author ?? "").trim(),
+  description: String(card?.description ?? "").trim(),
+  cardSummary: String(card?.cardSummary ?? "").trim(),
+  originalDescription: String(card?.originalDescription ?? "").trim(),
+  tags: Array.isArray(card?.tags) ? card.tags.map((tag) => String(tag ?? "").trim()).filter(Boolean) : [],
+  downloadUrl: String(card?.downloadUrl ?? "").trim(),
+  adult: card?.adult === true,
+  warnings: Array.isArray(card?.warnings) ? card.warnings.map((item) => String(item ?? "").trim()).filter(Boolean) : [],
+  license: String(card?.license ?? "").trim(),
+  sourceUrl: String(card?.sourceUrl ?? "").trim(),
+  cardFile: String(card?.cardFile ?? "").trim(),
+  imageFile: String(card?.imageFile ?? "").trim()
 });

@@ -3,6 +3,7 @@
   "private": true,
   "version": "0.1.0",
   "description": "A local-first personal AI character chat platform.",
+  "main": "desktop/main.js",
   "workspaces": [
     "frontend",
     "backend"
@@ -11,9 +12,51 @@
     "dev": "concurrently -n api,web -c teal,cyan \"npm run dev -w backend\" \"npm run dev -w frontend\"",
     "build": "npm run build -w frontend",
     "start": "npm run start -w backend",
-    "test": "npm run test -w backend"
+    "test": "npm run test -w backend",
+    "build:web": "npm run build -w frontend",
+    "package:test": "npm run build:web && electron-builder --win portable",
+    "package:windows": "npm run build:web && electron-builder --win portable",
+    "package:linux": "npm run build:web && electron-builder --linux AppImage"
+  },
+  "dependencies": {
+    "cors": "^2.8.5",
+    "dotenv": "^16.4.7",
+    "express": "^4.21.2",
+    "multer": "^2.0.2",
+    "sharp": "^0.34.5",
+    "yauzl-promise": "^4.0.0",
+    "yazl": "^3.3.1"
   },
   "devDependencies": {
-    "concurrently": "^8.2.2"
+    "concurrently": "^8.2.2",
+    "electron": "^37.1.0",
+    "electron-builder": "^26.0.12"
+  },
+  "build": {
+    "appId": "com.lumentale.app",
+    "productName": "LumenTale",
+    "directories": {
+      "output": "dist-electron"
+    },
+    "files": [
+      "desktop/**/*",
+      "backend/src/**/*",
+      "backend/package.json",
+      "backend/fixtures/**/*",
+      "frontend/dist/**/*",
+      "package.json"
+    ],
+    "asar": true,
+    "win": {
+      "target": [
+        "portable"
+      ]
+    },
+    "linux": {
+      "target": [
+        "dir",
+        "AppImage"
+      ]
+    }
   }
 }

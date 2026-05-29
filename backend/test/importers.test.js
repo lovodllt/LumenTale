@@ -3,8 +3,25 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { normalizeCharacter, normalizeWorldbook, suggestCharacterTags } from "../src/importers.js";
+import { normalizeCharacter, normalizeWorldbook, parsePngCharacterCard, suggestCharacterTags } from "../src/importers.js";
 import { JsonStore } from "../src/store.js";
+
+const buildPngTextChunk = (keyword, text) => {
+  const keywordBuffer = Buffer.from(keyword, "latin1");
+  const textBuffer = Buffer.from(text, "latin1");
+  const data = Buffer.concat([keywordBuffer, Buffer.from([0]), textBuffer]);
+  const chunkType = Buffer.from("tEXt");
+  const length = Buffer.alloc(4);
+  length.writeUInt32BE(data.length, 0);
+  const crc = Buffer.alloc(4);
+  return Buffer.concat([length, chunkType, data, crc]);
+};
+
+const buildPngWithCharaPayload = (payload) =>
+  Buffer.concat([
+    Buffer.from("89504e470d0a1a0a", "hex"),
+    buildPngTextChunk("chara", Buffer.from(JSON.stringify(payload), "utf8").toString("latin1"))
+  ]);
 
 test("normalizeCharacter maps common character card fields", () => {
   const character = normalizeCharacter({
@@ -79,6 +96,22 @@ test("normalizeWorldbook imports entries with enabled flags and priorities", () 
   assert.equal(worldbook.entries[0].title, "Gate");
   assert.equal(worldbook.entries[0].priority, 77);
   assert.equal(worldbook.entries[0].enabled, false);
+});
+
+test("parsePngCharacterCard reads embedded JSON from PNG text chunks", () => {
+  const payload = {
+    name: "Lorebook",
+    entries: [
+      {
+        comment: "Gate",
+        content: "A sealed door."
+      }
+    ]
+  };
+  const parsed = parsePngCharacterCard(buildPngWithCharaPayload(payload));
+
+  assert.equal(parsed.name, "Lorebook");
+  assert.equal(parsed.entries[0].comment, "Gate");
 });
 
 test("normalizeCharacter export-facing shape can be reduced to reusable prompt content", () => {

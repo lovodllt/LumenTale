@@ -1,19 +1,22 @@
 import fs from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import { randomUUID } from "node:crypto";
 import {
   normalizeConversationConfigTemplate,
   normalizeConversationContextSettings,
   normalizeRuntimePresentationConfig
 } from "./importers.js";
+import {
+  getCanonicalTagList,
+  getTagLibraryVersion,
+  normalizeTagLibrary,
+  normalizeTags
+} from "./tag-library.js";
 
 const now = () => new Date().toISOString();
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const fixtureSeedDir = path.resolve(__dirname, "..", "fixtures", "seed");
-const fixtureSeedVersion = 3;
 const legacySeedPruneVersion = 2;
+const retiredFixtureCleanupVersion = 1;
 const playModeIsolationVersion = 1;
 const providerIdMigrationVersion = 1;
 const assetDisplayNameMigrationVersion = 1;
@@ -21,14 +24,37 @@ const characterTagCleanupVersion = 1;
 const conversationContextVersion = 1;
 const cardRuntimeConfigVersion = 1;
 const cardConversationDefaultsVersion = 1;
-const tagLibraryVersion = 1;
+const providerModelLibraryVersion = 1;
 const providerSecretsFileName = "provider-secrets.json";
+const importSourceRootPrefix = "import-sources/";
 const obsoleteFixtureSources = new Set([
   "https://raw.githubusercontent.com/SillyTavern/SillyTavern-Content/main/assets/character/default_CodingSensei.png",
   "https://raw.githubusercontent.com/SillyTavern/SillyTavern/release/default/content/Eldoria.json"
 ]);
+const retiredFixtureCharacterSources = new Set([
+  "https://raw.githubusercontent.com/teknium1/character-cards/main/programming%20team/drstellaturing-llmexpert.json"
+]);
+const retiredFixtureWorldSources = new Set([
+  "https://raw.githubusercontent.com/vegu-ai/talemate/main/scenes/infinity-quest/infinity-quest.json"
+]);
 
 const isRecord = (value) => Boolean(value) && typeof value === "object" && !Array.isArray(value);
+const normalizeImportSourceRelativePath = (value = "") => {
+  const normalized = String(value ?? "").trim().replace(/\\/g, "/").replace(/^\/+/, "");
+  if (!normalized) return "";
+  return normalized.startsWith(importSourceRootPrefix) ? normalized : normalized.replace(/^import-sources\//, importSourceRootPrefix);
+};
+const toStoredImportSourcePath = (value = "", dataDir = "") => {
+  const normalized = String(value ?? "").trim();
+  if (!normalized) return "";
+  if (path.isAbsolute(normalized) && dataDir) {
+    const relativeToDataDir = path.relative(dataDir, path.resolve(normalized)).replace(/\\/g, "/");
+    if (!relativeToDataDir.startsWith("..") && relativeToDataDir.startsWith(importSourceRootPrefix)) {
+      return normalizeImportSourceRelativePath(relativeToDataDir);
+    }
+  }
+  return normalizeImportSourceRelativePath(normalized);
+};
 
 const pathExists = async (targetPath) => {
   try {
@@ -52,6 +78,32 @@ const copyDirContents = async (sourceDir, targetDir) => {
 
 const sanitizeProviderForStorage = (provider) => ({
   ...provider,
+  importedModels: Array.isArray(provider?.importedModels)
+    ? provider.importedModels
+        .map((model) => ({
+          id: String(model?.id ?? "").trim(),
+          label: String(model?.label ?? "").trim(),
+          ownedBy: String(model?.ownedBy ?? "").trim()
+        }))
+        .filter((model) => model.id)
+    : [],
+  status: isRecord(provider?.status)
+    ? {
+        state:
+          String(provider.status.state ?? "").trim() === "ok" ||
+          String(provider.status.state ?? "").trim() === "error" ||
+          String(provider.status.state ?? "").trim() === "disabled" ||
+          String(provider.status.state ?? "").trim() === "unknown"
+            ? String(provider.status.state).trim()
+            : "unknown",
+        message: String(provider.status.message ?? "").trim(),
+        checkedAt: String(provider.status.checkedAt ?? "").trim()
+      }
+    : {
+        state: "unknown",
+        message: "",
+        checkedAt: ""
+      },
   apiKey: ""
 });
 
@@ -135,44 +187,7 @@ const defaultUserDataRoot = () => {
 const resolveDefaultUserDataDir = (appName = "LumenTale") =>
   path.join(defaultUserDataRoot(), appName);
 
-const readFixtureJson = async (filename) => {
-  const raw = await fs.readFile(path.join(fixtureSeedDir, filename), "utf8");
-  return JSON.parse(raw);
-};
-
-const materializeCharacter = (fixture) => ({
-  ...fixture,
-  id: randomUUID(),
-  createdAt: now(),
-  updatedAt: now()
-});
-
-const materializeWorldbook = (fixture) => ({
-  ...fixture,
-  id: randomUUID(),
-  entries: (fixture.entries ?? []).map((entry) => ({
-    ...entry,
-    id: randomUUID()
-  })),
-  createdAt: now(),
-  updatedAt: now()
-});
-
-const normalizeTagList = (tags = []) =>
-  [...new Set(
-    (Array.isArray(tags) ? tags : [tags])
-      .flatMap((tag) => String(tag ?? "").split(/[,\u3001\uff0c]/))
-      .map((tag) => tag.trim())
-      .filter((tag) => tag && tag !== "原创" && tag !== "原创内容")
-  )].slice(0, 6);
-
-const normalizeTagLibrary = (tags = []) =>
-  [...new Set(
-    (Array.isArray(tags) ? tags : [tags])
-      .flatMap((tag) => String(tag ?? "").split(/[,\u3001\uff0c]/))
-      .map((tag) => tag.trim())
-      .filter((tag) => tag && tag !== "原创" && tag !== "原创内容")
-  )].sort((a, b) => a.localeCompare(b, "zh-Hans-CN"));
+const normalizeTagList = (tags = []) => normalizeTags(tags).slice(0, 6);
 
 const collectKnownTags = (data) => [
   ...(data.characters ?? []).flatMap((character) => character.tags ?? []),
@@ -218,76 +233,6 @@ const normalizeConversationRuntimeState = (value = {}) => ({
   introResultText: String(value?.introResultText ?? "").trim(),
   enteredChatAt: String(value?.enteredChatAt ?? "").trim()
 });
-
-const findBySource = (items, fixture) =>
-  items.find((item) => item.source?.url && item.source.url === fixture.source?.url) ??
-  items.find((item) => item.name === fixture.name && item.source?.name === fixture.source?.name);
-
-const applyFixtureSeed = async (data) => {
-  data.meta ??= { appName: "LumenTale", version: "0.1.0", createdAt: now() };
-  if ((data.meta.fixtureSeedVersion ?? 0) >= fixtureSeedVersion) {
-    return false;
-  }
-
-  data.characters ??= [];
-  data.worldbooks ??= [];
-  data.worldPacks ??= [];
-  data.conversations ??= [];
-
-  const [characterFixture, worldbookFixture, worldPackFixture] = await Promise.all([
-    readFixtureJson("character-dr-stella-turing.json"),
-    readFixtureJson("worldbook-infinity-quest.json"),
-    readFixtureJson("worldpack-infinity-quest.json")
-  ]);
-
-  let worldbook = findBySource(data.worldbooks, worldbookFixture);
-  if (!worldbook) {
-    worldbook = materializeWorldbook(worldbookFixture);
-    data.worldbooks.unshift(worldbook);
-  } else if ((worldbook.entries?.length ?? 0) < (worldbookFixture.entries?.length ?? 0)) {
-    worldbook.description = worldbookFixture.description;
-    worldbook.source = worldbookFixture.source;
-    worldbook.entries = (worldbookFixture.entries ?? []).map((entry) => ({
-      ...entry,
-      id: randomUUID()
-    }));
-    worldbook.updatedAt = now();
-  }
-
-  let character = findBySource(data.characters, characterFixture);
-  if (!character) {
-    character = materializeCharacter(characterFixture);
-    data.characters.unshift(character);
-  }
-
-  const existingPack = data.worldPacks.find((pack) => pack.source?.url === worldPackFixture.source?.url);
-  if (!existingPack) {
-    data.worldPacks.unshift({
-      ...worldPackFixture,
-      id: randomUUID(),
-      worldbookIds: [worldbook.id],
-      presetId: "",
-      createdAt: now(),
-      updatedAt: now()
-    });
-  } else {
-    existingPack.name = worldPackFixture.name;
-    existingPack.subtitle = worldPackFixture.subtitle;
-    existingPack.description = worldPackFixture.description;
-    existingPack.tags = worldPackFixture.tags;
-    existingPack.coverColor = worldPackFixture.coverColor;
-    existingPack.coverUrl = worldPackFixture.coverUrl;
-    existingPack.openingScene = worldPackFixture.openingScene;
-    existingPack.source = worldPackFixture.source;
-    existingPack.worldbookIds = [worldbook.id];
-    delete existingPack.characterIds;
-    delete existingPack.startingCharacterId;
-    existingPack.updatedAt = now();
-  }
-
-  data.meta.fixtureSeedVersion = fixtureSeedVersion;
-  return true;
-};
 
 const applyPlayModeIsolation = (data) => {
   data.meta ??= { appName: "LumenTale", version: "0.1.0", createdAt: now() };
@@ -380,6 +325,55 @@ const pruneLegacyInventedSeed = (data) => {
   return true;
 };
 
+const pruneRetiredFixtureContent = (data) => {
+  data.meta ??= { appName: "LumenTale", version: "0.1.0", createdAt: now() };
+  if ((data.meta.retiredFixtureCleanupVersion ?? 0) >= retiredFixtureCleanupVersion) {
+    return false;
+  }
+
+  const removedCharacterIds = new Set(
+    (data.characters ?? [])
+      .filter((character) => {
+        const sourceUrl = String(character.source?.url ?? "").trim();
+        return retiredFixtureCharacterSources.has(sourceUrl) || (!sourceUrl && character.name === "Dr. Stella Turing");
+      })
+      .map((character) => character.id)
+  );
+  const removedWorldbookIds = new Set(
+    (data.worldbooks ?? [])
+      .filter((worldbook) => {
+        const sourceUrl = String(worldbook.source?.url ?? "").trim();
+        return retiredFixtureWorldSources.has(sourceUrl) || (!sourceUrl && worldbook.name === "Infinity Quest");
+      })
+      .map((worldbook) => worldbook.id)
+  );
+  const removedWorldPackIds = new Set(
+    (data.worldPacks ?? [])
+      .filter((pack) => {
+        const sourceUrl = String(pack.source?.url ?? "").trim();
+        return retiredFixtureWorldSources.has(sourceUrl) || (!sourceUrl && pack.name === "Infinity Quest");
+      })
+      .map((pack) => pack.id)
+  );
+
+  data.characters = (data.characters ?? []).filter((character) => !removedCharacterIds.has(character.id));
+  data.worldbooks = (data.worldbooks ?? []).filter((worldbook) => !removedWorldbookIds.has(worldbook.id));
+  data.worldPacks = (data.worldPacks ?? [])
+    .filter((pack) => !removedWorldPackIds.has(pack.id))
+    .map((pack) => ({
+      ...pack,
+      worldbookIds: (pack.worldbookIds ?? []).filter((id) => !removedWorldbookIds.has(id))
+    }));
+  data.conversations = (data.conversations ?? []).filter(
+    (conversation) =>
+      !removedCharacterIds.has(conversation.characterId) &&
+      !removedWorldPackIds.has(conversation.worldPackId)
+  );
+
+  data.meta.retiredFixtureCleanupVersion = retiredFixtureCleanupVersion;
+  return true;
+};
+
 const seedStore = () => {
   const localProviderId = randomUUID();
   const openAIProviderId = randomUUID();
@@ -402,7 +396,13 @@ const seedStore = () => {
         baseUrl: "http://localhost:11434/v1",
         apiKey: "",
         group: "",
-        enabled: true
+        enabled: true,
+        importedModels: [],
+        status: {
+          state: "unknown",
+          message: "",
+          checkedAt: ""
+        }
       },
       {
         id: openAIProviderId,
@@ -411,7 +411,13 @@ const seedStore = () => {
         baseUrl: "https://api.openai.com/v1",
         apiKey: "",
         group: "",
-        enabled: false
+        enabled: false,
+        importedModels: [],
+        status: {
+          state: "disabled",
+          message: "渠道未启用",
+          checkedAt: ""
+        }
       }
     ],
     presets: [
@@ -460,6 +466,35 @@ const ensureCollections = (data) => {
     data.exploreTranslations && typeof data.exploreTranslations === "object" && !Array.isArray(data.exploreTranslations)
       ? data.exploreTranslations
       : {};
+  data.providers = data.providers.map((provider) => ({
+    ...provider,
+    importedModels: Array.isArray(provider?.importedModels)
+      ? provider.importedModels
+          .map((model) => ({
+            id: String(model?.id ?? "").trim(),
+            label: String(model?.label ?? "").trim(),
+            ownedBy: String(model?.ownedBy ?? "").trim()
+          }))
+          .filter((model) => model.id)
+      : [],
+    status: isRecord(provider?.status)
+      ? {
+          state:
+            String(provider.status.state ?? "").trim() === "ok" ||
+            String(provider.status.state ?? "").trim() === "error" ||
+            String(provider.status.state ?? "").trim() === "disabled" ||
+            String(provider.status.state ?? "").trim() === "unknown"
+              ? String(provider.status.state).trim()
+              : "unknown",
+          message: String(provider.status.message ?? "").trim(),
+          checkedAt: String(provider.status.checkedAt ?? "").trim()
+        }
+      : {
+          state: provider?.enabled === false ? "disabled" : "unknown",
+          message: provider?.enabled === false ? "渠道未启用" : "",
+          checkedAt: ""
+        }
+  }));
 };
 
 const applyProviderIdMigration = (data) => {
@@ -607,9 +642,10 @@ const applyCardConversationDefaultsMigration = (data) => {
 
 const applyTagLibraryMigration = (data) => {
   ensureCollections(data);
-  let changed = (data.meta.tagLibraryVersion ?? 0) < tagLibraryVersion;
+  let changed = (data.meta.tagLibraryVersion ?? 0) < getTagLibraryVersion();
 
   const nextTagLibrary = normalizeTagLibrary([
+    ...getCanonicalTagList(),
     ...(data.tagLibrary ?? []),
     ...collectKnownTags(data)
   ]);
@@ -619,7 +655,90 @@ const applyTagLibraryMigration = (data) => {
     changed = true;
   }
 
-  data.meta.tagLibraryVersion = tagLibraryVersion;
+  data.meta.tagLibraryVersion = getTagLibraryVersion();
+  return changed;
+};
+
+const applyProviderModelLibraryMigration = (data) => {
+  ensureCollections(data);
+  let changed = (data.meta.providerModelLibraryVersion ?? 0) < providerModelLibraryVersion;
+
+  for (const provider of data.providers) {
+    const linkedModels = new Map(
+      (Array.isArray(provider.importedModels) ? provider.importedModels : [])
+        .map((model) => [String(model?.id ?? "").trim(), {
+          id: String(model?.id ?? "").trim(),
+          label: String(model?.label ?? "").trim(),
+          ownedBy: String(model?.ownedBy ?? "").trim()
+        }])
+        .filter(([id]) => id)
+    );
+
+    for (const preset of data.presets) {
+      const matchesProvider =
+        String(preset?.providerId ?? "").trim() === String(provider?.id ?? "").trim() ||
+        String(preset?.providerName ?? "").trim() === String(provider?.name ?? "").trim();
+      const modelId = String(preset?.model ?? "").trim();
+      if (!matchesProvider || !modelId || linkedModels.has(modelId)) continue;
+      linkedModels.set(modelId, {
+        id: modelId,
+        label: modelId,
+        ownedBy: ""
+      });
+      changed = true;
+    }
+
+    const nextImportedModels = Array.from(linkedModels.values()).sort((a, b) => a.id.localeCompare(b.id, "zh-Hans-CN"));
+    if (JSON.stringify(nextImportedModels) !== JSON.stringify(provider.importedModels ?? [])) {
+      provider.importedModels = nextImportedModels;
+      changed = true;
+    }
+
+    const nextStatus = provider.enabled === false
+      ? {
+          state: "disabled",
+          message: "渠道未启用",
+          checkedAt: String(provider?.status?.checkedAt ?? "").trim()
+        }
+      : {
+          state:
+            String(provider?.status?.state ?? "").trim() === "ok" ||
+            String(provider?.status?.state ?? "").trim() === "error" ||
+            String(provider?.status?.state ?? "").trim() === "unknown"
+              ? String(provider.status.state).trim()
+              : "unknown",
+          message: String(provider?.status?.message ?? "").trim(),
+          checkedAt: String(provider?.status?.checkedAt ?? "").trim()
+        };
+    if (JSON.stringify(nextStatus) !== JSON.stringify(provider.status ?? {})) {
+      provider.status = nextStatus;
+      changed = true;
+    }
+  }
+
+  data.meta.providerModelLibraryVersion = providerModelLibraryVersion;
+  return changed;
+};
+
+const normalizeSourceLocalPathsForStorage = (data, dataDir = "") => {
+  ensureCollections(data);
+  let changed = false;
+  const normalizeSource = (source) => {
+    if (!isRecord(source)) return source;
+    const nextLocalPath = toStoredImportSourcePath(source.localPath, dataDir);
+    if (!nextLocalPath) {
+      if (source.localPath === undefined) return source;
+      const { localPath: _localPath, ...rest } = source;
+      changed = true;
+      return rest;
+    }
+    if (nextLocalPath === source.localPath) return source;
+    changed = true;
+    return { ...source, localPath: nextLocalPath };
+  };
+  data.characters = (data.characters ?? []).map((character) => ({ ...character, source: normalizeSource(character.source) }));
+  data.worldbooks = (data.worldbooks ?? []).map((worldbook) => ({ ...worldbook, source: normalizeSource(worldbook.source) }));
+  data.worldPacks = (data.worldPacks ?? []).map((worldPack) => ({ ...worldPack, source: normalizeSource(worldPack.source) }));
   return changed;
 };
 
@@ -633,6 +752,7 @@ const normalizeStoreData = (data) => {
   changed = applyCardRuntimeConfigMigration(data) || changed;
   changed = applyCardConversationDefaultsMigration(data) || changed;
   changed = applyTagLibraryMigration(data) || changed;
+  changed = applyProviderModelLibraryMigration(data) || changed;
   return changed;
 };
 
@@ -706,6 +826,9 @@ export class JsonStore {
       if (normalizeStoreData(this.data)) {
         migrated = true;
       }
+      if (normalizeSourceLocalPathsForStorage(this.data, this.dataDir)) {
+        migrated = true;
+      }
       if (!Array.isArray(this.data.worldPacks)) {
         const firstWorldbook = this.data.worldbooks?.[0];
         this.data.worldPacks = firstWorldbook
@@ -727,16 +850,19 @@ export class JsonStore {
           : [];
         migrated = true;
       }
-      if (await applyFixtureSeed(this.data)) {
+      if (pruneLegacyInventedSeed(this.data)) {
         migrated = true;
       }
-      if (pruneLegacyInventedSeed(this.data)) {
+      if (pruneRetiredFixtureContent(this.data)) {
         migrated = true;
       }
       if (applyPlayModeIsolation(this.data)) {
         migrated = true;
       }
       if (normalizeStoreData(this.data)) {
+        migrated = true;
+      }
+      if (normalizeSourceLocalPathsForStorage(this.data, this.dataDir)) {
         migrated = true;
       }
       if (migrated) {
@@ -748,10 +874,11 @@ export class JsonStore {
       }
       this.data = seedStore();
       this.mergeProviderSecrets();
-      await applyFixtureSeed(this.data);
       pruneLegacyInventedSeed(this.data);
+      pruneRetiredFixtureContent(this.data);
       applyPlayModeIsolation(this.data);
       normalizeStoreData(this.data);
+      normalizeSourceLocalPathsForStorage(this.data, this.dataDir);
       await this.save();
     }
   }
@@ -763,6 +890,7 @@ export class JsonStore {
   async save() {
     ensureCollections(this.data);
     normalizeStoreData(this.data);
+    normalizeSourceLocalPathsForStorage(this.data, this.dataDir);
     this.mergeProviderSecrets();
     const payloadData = structuredClone(this.data);
     const { sanitizedProviders, providerApiKeys } = sanitizeProvidersForStorage(payloadData.providers);
@@ -786,8 +914,14 @@ export class JsonStore {
     return result;
   }
 
-  async replace(nextData) {
+  async replace(nextData, options = {}) {
     this.data = structuredClone(nextData);
+    if (options.providerSecrets !== undefined) {
+      this.providerSecrets = normalizeProviderSecretsPayload(options.providerSecrets);
+      const merged = mergeProvidersWithSecrets(this.data.providers, this.providerSecrets);
+      this.data.providers = merged.providers;
+      this.providerSecrets = merged.providerSecrets;
+    }
     await this.save();
     return this.snapshot();
   }

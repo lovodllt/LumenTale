@@ -1,5 +1,8 @@
 import type {
   Asset,
+  BackupExportResult,
+  BackupImportResult,
+  BackupSelection,
   BootstrapData,
   Character,
   Conversation,
@@ -74,12 +77,35 @@ export const downloadFile = async (path: string, filename: string) => {
   URL.revokeObjectURL(url);
 };
 
+export const revealSourceFileInDesktop = async (filePath: string): Promise<{ ok: boolean; mode: "reveal" | "open-directory" }> => {
+  if (!filePath.trim()) {
+    throw new Error("当前没有可打开的本地源文件路径。");
+  }
+  if (window.lumentaleDesktop?.revealSourceFile) {
+    return window.lumentaleDesktop.revealSourceFile(filePath);
+  }
+  return request<{ ok: boolean; mode: "reveal" | "open-directory" }>("/api/system/reveal-source-file", {
+    method: "POST",
+    body: JSON.stringify({ filePath })
+  });
+};
+
 export const api = {
+  revealSourceFileInDesktop,
+  reconcileImportState: () =>
+    request<{ ok: boolean; counts: { charactersUpdated: number; worldbooksUpdated: number; worldPacksUpdated: number } }>(
+      "/api/maintenance/reconcile-import-state",
+      {
+        method: "POST",
+        body: JSON.stringify({})
+      }
+    ),
   bootstrap: () => request<BootstrapData>("/api/bootstrap"),
-  searchExplore: (params: { q?: string; source?: string; page?: number; perPage?: number; includeAdult?: boolean; tags?: string[]; excludeTags?: string[] }) => {
+  searchExplore: (params: { q?: string; source?: string; status?: "all" | "pending" | "imported"; page?: number; perPage?: number; includeAdult?: boolean; tags?: string[]; excludeTags?: string[] }) => {
     const search = new URLSearchParams({
       q: params.q ?? "",
       source: params.source ?? "all",
+      status: params.status ?? "all",
       page: String(params.page ?? 1),
       perPage: String(params.perPage ?? 24),
       includeAdult: String(Boolean(params.includeAdult)),
@@ -94,10 +120,10 @@ export const api = {
     request<ExploreDetailResponse>(`/api/explore/items/${encodeURIComponent(source)}/${encodeURIComponent(id)}/translate`, {
       method: "POST"
     }),
-  importExploreItem: (source: string, id: string, options?: { translate?: boolean }) =>
+  importExploreItem: (source: string, id: string) =>
     request<ExploreImportResponse>(`/api/explore/items/${encodeURIComponent(source)}/${encodeURIComponent(id)}/import`, {
       method: "POST",
-      body: JSON.stringify({ translate: Boolean(options?.translate) })
+      body: JSON.stringify({})
     }),
   sendMessage: (conversationId: string, content: string) =>
     request<{ conversation: Conversation }>(`/api/conversations/${conversationId}/messages`, {
@@ -177,10 +203,9 @@ export const api = {
       method: "POST",
       body: JSON.stringify(character)
     }),
-  importCharacter: async (file: File, options?: { translate?: boolean }) => {
+  importCharacter: async (file: File) => {
     const body = new FormData();
     body.append("file", file);
-    body.append("translate", String(Boolean(options?.translate)));
     const response = await fetch("/api/import/character", { method: "POST", body });
     if (!response.ok) {
       const payload = await response.json().catch(() => ({}));
@@ -222,6 +247,11 @@ export const api = {
     }
     return response.json() as Promise<WorldPack>;
   },
+  exportBackup: (selection: BackupSelection) =>
+    request<BackupExportResult>("/api/backup/export", {
+      method: "POST",
+      body: JSON.stringify({ selection })
+    }),
   importBackup: async (file: File) => {
     const body = new FormData();
     body.append("file", file);
@@ -230,7 +260,7 @@ export const api = {
       const payload = await response.json().catch(() => ({}));
       throw new Error(payload.error ?? "Import failed.");
     }
-    return response.json() as Promise<{ ok: boolean; backupPath: string; counts: Record<string, number> }>;
+    return response.json() as Promise<BackupImportResult>;
   },
   importConversation: async (file: File) => {
     const body = new FormData();

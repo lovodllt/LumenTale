@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useState } from "react";
-import { Navigate, Route, Routes, useLocation } from "react-router-dom";
+import { useEffect, useState } from "react";
+import { Navigate, Route, Routes } from "react-router-dom";
 import { api } from "./lib/api";
 import type {
   Asset,
@@ -41,6 +41,20 @@ type DensityMode = "comfortable" | "compact";
 const getSystemTheme = () =>
   window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
 
+const resolveConversationUpdate = (current: Conversation, incoming: Conversation) => {
+  const currentUpdatedAt = Date.parse(current.updatedAt || "");
+  const incomingUpdatedAt = Date.parse(incoming.updatedAt || "");
+  if (Number.isFinite(currentUpdatedAt) && Number.isFinite(incomingUpdatedAt)) {
+    if (incomingUpdatedAt < currentUpdatedAt) {
+      return current;
+    }
+    if (incomingUpdatedAt === currentUpdatedAt && incoming.messages.length < current.messages.length) {
+      return current;
+    }
+  }
+  return incoming;
+};
+
 export default function App() {
   const [data, setData] = useState<BootstrapData>(emptyData);
   const [loading, setLoading] = useState(true);
@@ -56,11 +70,11 @@ export default function App() {
     const saved = localStorage.getItem("lumentale-density-mode");
     return saved === "compact" ? "compact" : "comfortable";
   });
-  const location = useLocation();
-
   useEffect(() => {
     api
-      .bootstrap()
+      .reconcileImportState()
+      .catch(() => null)
+      .then(() => api.bootstrap())
       .then(setData)
       .catch((err: Error) => setError(err.message))
       .finally(() => setLoading(false));
@@ -70,8 +84,15 @@ export default function App() {
     const media = window.matchMedia("(prefers-color-scheme: dark)");
     const sync = () => setResolvedTheme((themeMode === "system" ? getSystemTheme() : themeMode) as "light" | "dark");
     sync();
-    media.addEventListener("change", sync);
-    return () => media.removeEventListener("change", sync);
+    if (typeof media.addEventListener === "function") {
+      media.addEventListener("change", sync);
+      return () => media.removeEventListener("change", sync);
+    }
+    if (typeof media.addListener === "function") {
+      media.addListener(sync);
+      return () => media.removeListener(sync);
+    }
+    return undefined;
   }, [themeMode]);
 
   useEffect(() => {
@@ -81,21 +102,40 @@ export default function App() {
     localStorage.setItem("lumentale-density-mode", densityMode);
   }, [resolvedTheme, themeMode, densityMode]);
 
-  const currentTitle = useMemo(() => {
-    if (location.pathname.startsWith("/me")) return "我的";
-    if (location.pathname.startsWith("/explore")) return "探索";
-    if (location.pathname.startsWith("/launch")) return "介绍页";
-    if (location.pathname.startsWith("/play")) return "跳转中";
-    if (location.pathname.startsWith("/characters")) return "角色卡";
-    if (location.pathname.startsWith("/worldpacks")) return "世界包";
-    if (location.pathname.startsWith("/worldbooks")) return "设定库";
-    if (location.pathname.startsWith("/presets")) return "预设";
-    if (location.pathname.startsWith("/assets")) return "素材库";
-    if (location.pathname.startsWith("/settings")) return "设置";
-    return "聊天";
-  }, [location.pathname]);
+  useEffect(() => {
+    const timers = new WeakMap<Element, number>();
+    const activeTimers = new Set<number>();
+    const markScrolling = (target: EventTarget | null) => {
+      if (!(target instanceof Element)) return;
+      target.classList.add("is-scrolling");
+      const currentTimer = timers.get(target);
+      if (currentTimer) {
+        window.clearTimeout(currentTimer);
+        activeTimers.delete(currentTimer);
+      }
+      const nextTimer = window.setTimeout(() => {
+        target.classList.remove("is-scrolling");
+        timers.delete(target);
+        activeTimers.delete(nextTimer);
+      }, 320);
+      timers.set(target, nextTimer);
+      activeTimers.add(nextTimer);
+    };
+
+    const handleScroll = (event: Event) => {
+      markScrolling(event.target);
+    };
+
+    document.addEventListener("scroll", handleScroll, true);
+    return () => {
+      document.removeEventListener("scroll", handleScroll, true);
+      activeTimers.forEach((timerId) => window.clearTimeout(timerId));
+      activeTimers.clear();
+    };
+  }, []);
 
   const refresh = async () => {
+    await api.reconcileImportState().catch(() => null);
     setData(await api.bootstrap());
   };
 
@@ -103,7 +143,7 @@ export default function App() {
     setData((previous) => ({
       ...previous,
       conversations: previous.conversations.map((item) =>
-        item.id === conversation.id ? conversation : item
+        item.id === conversation.id ? resolveConversationUpdate(item, conversation) : item
       )
     }));
   };
@@ -145,7 +185,6 @@ export default function App() {
 
   return (
     <Shell
-      title={currentTitle}
       error={error}
       theme={resolvedTheme}
       onThemeToggle={() => setThemeMode((current) => {
@@ -159,7 +198,7 @@ export default function App() {
         <div className="loading-panel">正在启动 LumenTale 本地工作台...</div>
       ) : (
         <Routes>
-          <Route path="/" element={<Navigate to="/chat" replace />} />
+          <Route path="/" element={<Navigate to="/explore" replace />} />
           <Route
             path="/me"
             element={
@@ -168,7 +207,6 @@ export default function App() {
                 worldbooks={data.worldbooks}
                 worldPacks={data.worldPacks}
                 conversations={data.conversations}
-                assets={data.assets}
                 providers={data.providers}
                 presets={data.presets}
               />
@@ -181,6 +219,7 @@ export default function App() {
                 onCharacterUpdate={updateCharacter}
                 onWorldbookUpdate={updateWorldbook}
                 onRefresh={refresh}
+                tagLibrary={data.tagLibrary}
               />
             }
           />

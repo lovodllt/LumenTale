@@ -4,7 +4,6 @@ import {
   Bot,
   Boxes,
   Compass,
-  Images,
   MessageSquare,
   Moon,
   Pin,
@@ -17,7 +16,6 @@ import {
 } from "lucide-react";
 
 type ShellProps = {
-  title: string;
   error: string | null;
   theme: "light" | "dark";
   onThemeToggle: () => void;
@@ -26,18 +24,17 @@ type ShellProps = {
 
 const navItems = [
   { to: "/explore", label: "探索", icon: Compass },
-  { to: "/chat", label: "聊天", icon: MessageSquare },
-  { to: "/characters", label: "角色卡", icon: Bot },
+  { to: "/characters", label: "角色", icon: Bot },
   { to: "/worldpacks", label: "世界", icon: Boxes },
-  { to: "/assets", label: "素材库", icon: Images },
-  { to: "/me", label: "我的", icon: UserRound },
+  { to: "/chat", label: "聊天", icon: MessageSquare },
   { to: "/presets", label: "预设", icon: SlidersHorizontal },
-  { to: "/settings", label: "设置", icon: Settings }
-];
+  { to: "/settings", label: "设置", icon: Settings },
+  { to: "/me", label: "我的", icon: UserRound }
+] as const;
 
 const sidebarPinKey = "lumentale-sidebar-pinned";
 
-export function Shell({ title, error, theme, onThemeToggle, children }: ShellProps) {
+export function Shell({ error, theme, onThemeToggle, children }: ShellProps) {
   const [pinned, setPinned] = useState(() => localStorage.getItem(sidebarPinKey) === "1");
   const [expanded, setExpanded] = useState(() => localStorage.getItem(sidebarPinKey) === "1");
 
@@ -90,9 +87,6 @@ export function Shell({ title, error, theme, onThemeToggle, children }: ShellPro
 
       <main className="workspace">
         <header className="topbar">
-          <div>
-            <h1>{title}</h1>
-          </div>
           <div className="topbar-actions">
             <button
               className="icon-button"
@@ -102,7 +96,6 @@ export function Shell({ title, error, theme, onThemeToggle, children }: ShellPro
             >
               {theme === "dark" ? <Sun size={17} /> : <Moon size={17} />}
             </button>
-            <span className="local-badge">本地运行</span>
           </div>
         </header>
 

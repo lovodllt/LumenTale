@@ -50,6 +50,25 @@ test("importedSourceUrls includes character and worldbook source URLs", () => {
   assert.equal(urls.has("https://archive.example/api/character/generic/2"), true);
 });
 
+test("normalizeExploreItem preserves explicit imported flag on local entries", () => {
+  const item = normalizeExploreItem({
+    baseUrl: "",
+    importedUrls: new Set(),
+    item: {
+      id: "local-1",
+      source: "tmp",
+      name: "Local Card",
+      sourceUrl: "file:///repo/source/characters/Local-Card__1234.png",
+      thumbnailUrl: "/api/explore/image/library/tmp/local-1?variant=full",
+      imageUrl: "/api/explore/image/library/tmp/local-1?variant=full",
+      license: "local-review",
+      imported: true
+    }
+  });
+
+  assert.equal(item.imported, true);
+});
+
 test("searchExploreItems calls compatible Char Archive search endpoint", async () => {
   let requestedUrl = "";
   const fetchImpl = async (url) => {
